@@ -160,6 +160,10 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
                 .unwrap_or(1800);
             cmd::wait(ctx, timeout)
         }
+        "version" | "--version" | "-V" => {
+            println!("statica {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "status" => cmd::status(ctx),
         "doctor" => cmd::doctor(ctx),
         "avds" => cmd::avds(ctx),
