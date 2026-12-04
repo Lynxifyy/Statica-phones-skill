@@ -71,6 +71,21 @@ Measured boot times on a 4-vCPU/15 GB host without KVM:
 
 ## Rendering and screenshots
 
+Host-side SwiftShader is mandatory. `avdmanager create` writes `hw.gpu.enabled = no` into
+`config.ini`; with that value the emulator ignores `-gpu swiftshader_indirect`, the guest still
+counts frames in `dumpsys gfxinfo`, and the composited framebuffer is uniform black. `statica up`
+rewrites the file before every launch:
+
+```
+hw.gpu.enabled = yes
+hw.gpu.mode = swiftshader_indirect
+```
+
+An AVD whose userdata was first initialised with GPU disabled stays black even after the config is
+fixed; boot it once with `statica up --wipe` to re-initialise the guest. `statica display` reads the
+raw framebuffer and reports `live=true|false` plus the number of distinct byte values, which is the
+cheapest way to tell a real render from a black one.
+
 The `default` image renders through HWUI into the emulator's SwiftShader surface and screenshots
 work. The `aosp_atd` image does not draw frames on this host: `dumpsys gfxinfo <package>` reports
 `Total frames rendered: 0` and `screencap` returns a uniform black PNG even though the activity is
@@ -79,7 +94,8 @@ resumed. Treat visual evidence as unavailable on ATD and boot `default` instead.
 Check before trusting a screenshot:
 
 ```bash
-adb shell dumpsys gfxinfo com.example.app | grep 'Total frames'
+statica frames com.example.app          # >0 means the app drew
+statica display                         # live=true means the compositor produced pixels
 adb exec-out screencap -p > shot.png
 python3 - shot.png <<'PY'
 import struct, sys, zlib
@@ -187,6 +203,11 @@ Each port gets its own AVD, pid file, and log. Two TCG devices on four vCPUs wil
 sequential testing unless cross-version comparison is the point.
 
 ## Performance notes
+
+`statica bench --iterations 5` measures the adb operations that dominate agent sessions. On a
+4-vCPU TCG host: `adb devices` ~2 ms, batched `getprop` ~1.1 s, `dumpsys gfxinfo` ~1.4–3 s,
+`screencap` ~5.7 s, `uiautomator dump` ~7.4 s. Those guest-side costs set the floor for every
+workflow; the Rust CLI only removes host-side overhead around them (`status` −19%, `launch` −9%).
 
 - Use `default` + `x86_64` whenever screenshots or UI dumps matter; `aosp_atd` boots faster but
   draws no frames on this host.
