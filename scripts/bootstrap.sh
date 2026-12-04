@@ -39,6 +39,14 @@ if [ $# -gt 0 ]; then packages+=("$@"); fi
 log "installing: ${packages[*]}"
 "$SDKMANAGER" --sdk_root="$SDK" --install "${packages[@]}"
 
+if command -v cargo >/dev/null; then
+  log "building the statica CLI (Rust)"
+  "$(dirname "$0")/statica-build.sh" >/dev/null || log "CLI build failed; phone.sh still works"
+else
+  log "cargo not found: the Rust CLI is optional, scripts/phone.sh works without it"
+  log "install Rust for the faster CLI: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
+fi
+
 cat >&2 <<EOF
 bootstrap: done
 export ANDROID_HOME=$SDK
