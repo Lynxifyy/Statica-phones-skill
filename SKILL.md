@@ -6,13 +6,21 @@ description: This skill should be used when the user asks to "test on device", "
 # Statica Phone
 
 A Statica Phone is a disposable, headless phone that runs entirely on the agent's CPU and RAM.
-It is an Android emulator backed by QEMU with a writable data partition, so it can install apps,
-run them, be driven through touch/keyboard input, screenshotted, and inspected through logcat.
-The OS under test is swappable: pick an Android API level, image flavour, and guest ABI at boot.
-No physical device, USB, cloud farm, or account is involved.
+It is an Android emulator (QEMU) with a writable data partition, so it can install apps, run them,
+be driven through touch/keyboard input, screenshotted, and inspected through logcat. The OS under
+test is swappable: pick an Android API level, image flavour, and guest ABI at boot. No physical
+device, USB, cloud farm, or account is involved.
 
-Use it to answer "does this actually run?" — before a release, after a refactor, or when the user
-asks for evidence that an app or OS image boots and works.
+Use it to answer "does this actually run?" — before a release, after a refactor, or whenever the
+user asks for evidence that an app or OS image boots and works.
+
+Two front ends drive the same device:
+
+- `scripts/statica` — a Rust CLI (source in `src/`). Primary. One process per command, one adb
+  round-trip per fact, JSON output with `--json`, and behaviour that polls for state instead of
+  sleeping.
+- `scripts/phone.sh` — the original bash implementation. Fallback when `cargo` is unavailable, and
+  a readable reference for the raw adb commands.
 
 ## When to use it
 
@@ -21,7 +29,7 @@ Use this skill when the user wants to:
 - test an app on a device ("test on device", "check it on a phone", "run the APK")
 - produce visual evidence (screenshots, UI trees) of an app running
 - verify an app before release, or reproduce a crash outside unit tests
-- boot an Android version other than the host's tooling assumes
+- boot an Android version other than the host tooling assumes
 - exercise a non-Android phone OS in QEMU (see `references/other-phone-os.md`)
 
 Do not use it for iOS. iOS simulators require macOS and Xcode; there is no legal or technical path
@@ -30,144 +38,190 @@ on a Linux container. Say so plainly instead of improvising.
 ## Quick start
 
 ```bash
-# Point S at this skill's scripts directory wherever you installed it.
-S=.agents/skills/statica-phone/scripts   # e.g. ~/.claude/skills/statica-phone/scripts
-$S/bootstrap.sh                 # once per container: JDK, SDK tools, emulator, image
-$S/phone.sh up                  # boot; prints the adb serial (default emulator-5554)
-$S/phone.sh install app.apk
-$S/phone.sh launch com.example.app
-$S/phone.sh shot out.png
-$S/phone.sh logs --crash
-$S/phone.sh down
+# S points at this skill's scripts directory wherever you installed it.
+S=.agents/skills/statica-phone/scripts
+$S/bootstrap.sh            # once per container: JDK, SDK, emulator, image, Rust CLI
+$S/statica up              # boot; prints the adb serial (default emulator-5554)
+$S/statica install app.apk
+$S/statica preflight app.apk     # package, minSdk, ABIs vs this device
+$S/statica launch com.example.app
+$S/statica shot out.png
+$S/statica logs --crash
+$S/statica down
 ```
 
-`up` is idempotent: if the device is already booted it returns immediately, so a test session can
-call it at every step. Run `$S/phone.sh status` at any time to see devices, Android version, ABI,
-and boot state.
+`statica` builds itself on first use (`scripts/statica-build.sh` installs the binary to
+`~/.statica/bin/statica`). `up` is idempotent: if the device is already booted it returns
+immediately, so a session can call it at every step. `status` shows devices, Android version, API,
+ABI, and boot state; `doctor` shows host/SDK readiness.
 
 ## Core workflow: prove the app works on a device
 
-1. **Bootstrap once.** Run `scripts/bootstrap.sh`. It installs a JDK if missing, the Android
-   command-line tools, `platform-tools`, `emulator`, and one system image. Verify with
-   `phone.sh status` after the first boot.
-2. **Boot the phone.** `phone.sh up` creates an AVD named `statica-api<API>-<image>-<abi>` on
-   demand, launches it headless, waits for `sys.boot_completed`, unlocks the screen, and disables
-   animations. It prints the serial. Keep this device up for the whole session; cold boots are the
+1. **Bootstrap once.** `scripts/bootstrap.sh` installs a JDK if missing, the Android command-line
+   tools, `platform-tools`, `emulator`, one system image, and builds the Rust CLI when `cargo`
+   exists.
+2. **Boot the phone.** `statica up` creates an AVD named `statica-api<API>-<image>-<abi>` on demand,
+   fixes its GPU config, launches it headless, waits for `sys.boot_completed`, wakes and unlocks the
+   screen, disables animations, suppresses crash dialogs, and checks that the framebuffer is
+   actually rendering. It prints the serial. Keep the device up for the session: cold boots are the
    slow part.
-3. **Install the artifact.** `phone.sh install path/to/app.apk`, or pass a directory containing
-   split APKs. The script uses `install -r -g -t` so runtime permissions are granted and test-only
-   APKs are accepted. An `INSTALL_FAILED_NO_MATCHING_ABIS` error means the APK ships native code
-   only for an ABI the guest does not have; rebuild with the guest ABI or boot an `arm64-v8a` image.
-4. **Launch and observe.** `phone.sh launch <package>` starts the launcher activity (falling back
-   to `am start -W`). Then:
-   - `phone.sh shot report.png` captures what the user would see
-   - `phone.sh ui` dumps the accessibility tree with bounds, classes, and labels
-   - `phone.sh tap X Y`, `swipe`, `text "..."`, `key BACK|HOME|ENTER|<code>` drive the app
-   - `phone.sh logs` dumps logcat; `logs --crash` shows only `FATAL EXCEPTION`/`ANR` blocks
-5. **Judge the result.** A run counts as tested only when all of these hold:
-   - install output reports success
-   - the process is alive: `phone.sh shell pidof <package>` is non-empty
-   - the activity is resumed: `dumpsys activity activities` contains `topResumedActivity` or
-     `mResumedActivity` for the package
-   - the app actually drew frames: `dumpsys gfxinfo <package> | grep 'Total frames'` is greater
-     than zero
-   - the screenshot is a valid PNG and is not a uniform colour; open it and describe what it shows
-   - `logs --crash` finds no `FATAL EXCEPTION` or `ANR in` for the package
+3. **Check the artifact before installing.** `statica preflight app.apk` reports package, version,
+   minSdk, targetSdk, native ABIs, and the launcher activity, and fails when the APK needs a newer
+   API or an ABI the guest lacks — the two install failures that waste the most time.
+4. **Install.** `statica install app.apk`, or a directory of split APKs. Uses `install -r -g -t`, so
+   runtime permissions are granted and test-only APKs are accepted.
+5. **Launch and observe.**
+   - `statica launch <package>` resolves the launcher activity, runs `am start -W`, waits until the
+     package owns the resumed activity, and dismisses any "isn't responding" dialog that stole
+     focus.
+   - `statica shot report.png` captures the framebuffer (retries through blank frames).
+   - `statica ui` dumps the accessibility tree with bounds, classes, ids, and labels.
+   - `statica tap X Y`, `tap-text "Label"`, `swipe X1 Y1 X2 Y2 [ms]`, `text "..."`,
+     `key BACK|HOME|ENTER|<code>` drive the app.
+   - `statica wait-text "taps: 1"` blocks until the text appears in the UI tree.
+   - `statica logs` dumps logcat; `logs --crash [--pkg P]` shows only `FATAL EXCEPTION`/`ANR`
+     blocks for that package.
+   - `statica health` reports battery, memory, storage, and uptime; `display` reports framebuffer
+     size and whether pixels vary (a black screen is a failed render, not a passing test).
+6. **Judge the result.** A run counts as tested only when all of these hold:
+   - install reports success
+   - the process is alive (`statica shell pidof <package>` is non-empty)
+   - the package owns `topResumedActivity`
+   - `statica frames <package>` is greater than zero
+   - `statica display` reports `live=true` and the screenshot is not a uniform colour; open it and
+     describe what it shows
+   - `logs --crash --pkg <package>` finds nothing
    - the UI tree contains the text or controls the user expects, not an error dialog
-6. **Tear down.** `phone.sh down` stops this device; `down --all` stops every emulator. Never leave
-   emulators running: each one holds CPU and ~2 GB of RAM.
+7. **Tear down.** `statica down` stops this device; `down --all` stops every emulator. Never leave
+   emulators running: each holds CPU and ~2 GB of RAM.
 
-For a repeatable end-to-end gate, use the built-in smoke test:
+For a repeatable end-to-end gate:
 
 ```bash
-$S/phone.sh smoke --apk app.apk --pkg com.example.app --out statica-report
+$S/statica smoke --apk app.apk --pkg com.example.app --out statica-report --dwell 5
 ```
 
-It boots, installs, launches, waits, then screenshots, dumps UI and logcat, writes `report.md`,
-`screenshot.png`, `ui.txt`, `crashes.txt`, and exits non-zero when the process is gone, a crash
-block for the package exists, or the app rendered zero frames. Attach that directory to the final
-answer as evidence.
+It clears logcat, installs, launches, waits, screenshots, dumps UI and logcat, writes `report.md`,
+`screenshot.png`, `ui.txt`, `logcat.txt`, and `crashes.txt`, and exits non-zero when the install or
+launch fails, the process is gone, a crash block exists, zero frames rendered, or the display is
+uniform. It keeps going after a launch failure so the crash evidence still lands in the report.
 
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
-| `up [--api N] [--image default\|aosp_atd\|google_atd] [--abi A] [--port P] [--memory MB] [--cores N]` | Boot or reuse a device; prints serial |
-| `wait [serial]` | Block until boot completes (default timeout 1800 s) |
-| `status` | List devices with Android version, SDK, ABI, boot flag |
-| `install <apk\|dir>...` | Install APK(s), including split APK directories |
-| `launch <package>` | Start the app's launcher activity |
-| `shot [file.png]` | Screenshot from the framebuffer |
-| `ui` | Text dump of the accessibility tree |
-| `tap X Y` / `swipe X1 Y1 X2 Y2 [ms]` / `text STR` / `key CODE` | Input events |
-| `logs [--crash]` | Full logcat, or crash blocks only |
-| `shell <cmd...>` | Arbitrary adb shell command |
-| `smoke --apk F [--pkg P] [--out D] [--dwell S]` | Install→launch→screenshot/UI/logcat gate; fails on crash, dead process, or zero frames |
+| `up [--api N] [--image default\|aosp_atd\|google_atd] [--abi A] [--port P] [--memory MB] [--cores N] [--timeout S] [--snapshot] [--wipe]` | Boot or reuse a device; prints serial |
 | `down [--all]` | Stop device(s) |
+| `wait [--timeout S]` | Block until boot completes |
+| `status` | Devices with Android version, API, ABI, boot flag |
+| `doctor` | SDK, adb, emulator, JDK, GPU, CPU, AVD checks |
+| `avds` | List AVDs |
+| `preflight <apk>` | Package/minSdk/ABI checks before install |
+| `install <apk\|dir>...` | Install APK(s), including split directories |
+| `uninstall <pkg>` / `clear <pkg>` | Remove an app / wipe its data |
+| `launch <pkg> [--timeout S]` / `stop <pkg>` | Start / force-stop |
+| `shot [file.png]` | Screenshot |
+| `ui` | Accessibility tree |
+| `display` | Framebuffer size and liveness |
+| `frames <pkg>` | Frames rendered |
+| `tap X Y` / `tap-text TEXT` / `swipe ...` / `text STR` / `key CODE` | Input |
+| `wait-text TEXT [--timeout S]` | Wait for text to appear |
+| `dismiss` | Close "isn't responding" dialogs |
+| `logs [--crash] [--pkg P] [--lines N]` | logcat, or crash blocks |
+| `health` | Battery, memory, storage, uptime |
+| `record <file.mp4> [--seconds N]` | Screen recording |
+| `geo LAT LON` / `net [delay\|speed\|status ...]` | Emulated GPS / network shaping |
+| `pull <remote> <local>` / `push <local> <remote>` | File transfer |
+| `shell <cmd...>` | Arbitrary adb shell command |
+| `smoke --apk F [--pkg P] [--out D] [--dwell S]` | Evidence gate |
+| `bench [--iterations N]` | Latency of adb operations on this host |
 
-All commands accept environment overrides: `ANDROID_HOME` (SDK root, default
-`$HOME/.statica/sdk`), `STATICA_STATE` (pid/log directory, default `$HOME/.statica/run`),
-`STATICA_BOOT_TIMEOUT` (seconds). Select a non-default device with `--port`.
+Every command accepts `--json` for machine-readable output, and `--port N` / `--serial S` to pick a
+device. Environment overrides: `ANDROID_HOME` (SDK root, default `$HOME/.statica/sdk`),
+`STATICA_STATE` (pid/log directory, default `$HOME/.statica/run`).
 
 ## Choosing the guest OS
 
 The guest is defined by three coordinates passed to `up`:
 
-- **API level** (`--api 30` … `--api 36`): Android version. Test the minimum and target SDK the app
-  declares, not only the newest.
+- **API level** (`--api 30` … `--api 36`): test the minimum and target SDK the app declares.
 - **Image flavour** (`--image`):
-  - `default` — AOSP with a launcher and System UI. The default choice, and the only flavour
-    verified here to render frames and produce usable screenshots.
-  - `aosp_atd` — Automated Test Device, smaller and faster to boot, but on this host it renders
-    no frames: `dumpsys gfxinfo` stays at `Total frames rendered: 0` and `screencap` returns a
-    uniform black PNG. Use it only for non-visual checks (install, process alive, logcat).
-  - `google_atd` / `google_apis` — includes Play services; needed for apps that use FCM, Maps, or
-    Google sign-in. Allocate at least 3 GB of RAM.
-- **Guest ABI** (`--abi x86_64` or `arm64-v8a`): must match the APK's native libraries. x86_64 is
-  the fast path on x86_64 hosts; arm64 guests run under full instruction translation and are much
-  slower.
+  - `default` — AOSP with launcher and System UI. The only flavour verified here to render frames.
+  - `aosp_atd` — Automated Test Device, faster to boot, but on this host it renders no frames:
+    `Total frames rendered` stays 0 and screenshots are uniform black. Use for non-visual checks.
+  - `google_atd` / `google_apis` — includes Play services; needed for FCM, Maps, or Google sign-in.
+    Allocate at least 3 GB.
+- **Guest ABI** (`--abi x86_64` or `arm64-v8a`): must match the APK's native libraries.
 
-For a second device at the same time, pass `--port 5556` (and another `--memory`/`--cores` split);
-then use `--port 5556` on every subsequent command.
+For a second device at the same time, pass `--port 5556` and use `--port 5556` on every command.
+
+## Performance, measured
+
+The emulator is QEMU in TCG mode (no `/dev/kvm`), and its CPU translation is C++. Rust does not
+speed that up: boot time is unchanged by this rewrite. What the Rust CLI removes is per-command
+overhead — process spawns, redundant adb round-trips, and fixed sleeps. Measured on the same booted
+API 35 `default` x86_64 guest (median of 3–5 runs, wall clock, `bash scripts/phone.sh` vs
+`scripts/statica`):
+
+| Operation | bash | Rust | Change |
+| --- | --- | --- | --- |
+| `status` | 1322 ms | 1066 ms | −19% |
+| `launch` | 5371 ms | 4887 ms | −9% |
+| `shot` | 5686 ms | 5570 ms | −2% |
+| `ui` | 7591 ms | 7578 ms | ~0% |
+
+The remaining time is the guest doing the work (uiautomator dump ~7 s, screencap ~5.7 s under TCG).
+An 80% overall speed-up is not achievable without hardware virtualisation or snapshots; treat any
+claim of one as false for this environment. `statica bench` reproduces these numbers per host.
 
 ## Constraints on a CPU-only host
 
 - **No `/dev/kvm`.** The emulator refuses to start in software mode unless
-  `ANDROID_I_WANT_MY_TCG=yes` is exported; `phone.sh` sets it automatically and passes
-  `-accel off`. Boot takes minutes, not seconds. Measured on this 4-vCPU/15 GB host: about 2–5 minutes
-  for a warm `default` image and about 7 minutes for the first cold boot; `aosp_atd` boots in about
-  2 minutes even cold but renders no frames.
-- **No snapshots.** Quick-boot snapshots need an ext4 backing store; containers usually lack it, so
-  `phone.sh` boots cold with `-no-snapshot`. The AVD's data partition survives restarts, so the
-  second boot skips first-boot dex compilation.
-- **No GPU.** Rendering goes through SwiftShader (`-gpu swiftshader_indirect`). Screenshots work on
-  the `default` image; heavy games and GPU benchmarks are not representative. On `aosp_atd` the
-  guest never draws a frame, so screenshots are black.
-- **System ANRs are normal while the guest is busy.** `phone.sh wait` sets
-  `hide_error_dialogs=1` and closes system dialogs so they do not cover the app; if an ANR dialog
-  still appears, dismiss it with `am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS`.
-- **Disk.** One image plus userdata is roughly 2–4 GB. Check `df -h` before installing several API
-  levels; remove stale AVDs with `avdmanager delete avd -n <name>`.
-- **No Play Store login, no real telephony/SMS/camera.** Emulated sensors, GPS, and network are
-  available through extended controls, but do not claim hardware-specific behaviour was tested.
+  `ANDROID_I_WANT_MY_TCG=yes` is set; both front ends set it and pass `-accel off`. Measured on this
+  4-vCPU/15 GB host: 250–420 s cold boot of API 35 `default`, and ~9 minutes for a first boot that
+  also wipes userdata.
+- **GPU must be host-side SwiftShader.** `avdmanager` writes `hw.gpu.enabled = no`, which makes the
+  emulator ignore `-gpu swiftshader_indirect` and composite a black framebuffer while the guest
+  still reports frames. `statica up` rewrites the AVD's `config.ini` to `hw.gpu.enabled = yes` and
+  `hw.gpu.mode = swiftshader_indirect` before launching. If an AVD was ever booted with GPU
+  disabled, its userdata stays in software mode: boot once with `up --wipe` (or
+  `phone.sh up --cold`) to re-initialise it. `statica display` tells you whether the screen renders.
+- **No snapshots.** Quick-boot needs an ext4 backing store; on overlayfs the emulator logs
+  `Length mismatch ... device 'ram'` and cold boots anyway. Snapshots are opt-in (`up --snapshot`)
+  and are not used by default, because a failed load silently costs a full boot plus a save.
+- **System ANRs are normal while the guest is busy.** `up` sets `hide_error_dialogs=1`, closes
+  system dialogs, and `launch` taps "Wait" when a "System UI isn't responding" window holds focus.
+  `statica dismiss` does the same on demand.
+- **Disk.** One image plus userdata is roughly 2–4 GB. Check `df -h` before adding API levels;
+  remove stale AVDs with `avdmanager delete avd -n <name>`.
+- **No Play Store login, no real telephony/SMS/camera.** Emulated GPS and network shaping are
+  available (`geo`, `net`); do not claim hardware-specific behaviour was tested.
 
-## Reporting
+## Verification status
 
-State exactly what ran: API level, image flavour, ABI, APK version, and the evidence paths. Quote
-the crash lines when a test fails. Never claim "tested on device" from a build alone, and never
-present a screenshot taken before the app finished launching as proof that it works.
+Verified end to end on API 35 `default` x86_64 in this container:
 
-This workflow was verified on API 35 `default` x86_64: a hello-world APK installed, launched,
-rendered (screenshot shows its activity), and passed `smoke`; a deliberately crashing APK made
-`smoke` exit non-zero with the `FATAL EXCEPTION` block in `crashes.txt`.
+- `up` cold boot 250–420 s; `display` reports `live=true`; screenshot shows the launcher.
+- `preflight` on the fixture APKs reports `minSdk 24`, `targetSdk 35`, no native ABIs, launcher
+  activity resolved.
+- `install` + `launch` + `tap-text "Tap me"` + `ui` shows `taps: 1` (input reaches the app).
+- `smoke --apk hello.apk` → `result: PASS` (pid alive, 4 frames, display live, 0 crash blocks).
+- `smoke --apk crash.apk` → `result: FAIL` with the `FATAL EXCEPTION` block in `report.md`; exit
+  code 1.
+- `record`, `push`/`pull`, `shell`, `geo`, `net`, `health`, `logs --crash`, `dismiss` all exercised.
+
+Not verified, and not claimed: iOS, Play Store sign-in, hardware sensors, snapshot quick-boot,
+`aosp_atd` rendering.
 
 ## Additional resources
 
 - **`references/android-emulator.md`** — flags, AVD tuning, adb recipes, UI automation, multi-device
   setups, and how to read the boot log.
 - **`references/other-phone-os.md`** — booting postmarketOS, Ubuntu Touch, and Android-x86 images in
-  QEMU when the task requires a non-Android OS, plus what is not feasible.
-- **`references/troubleshooting.md`** — failure modes (offline device, boot loop, no matching ABIs,
-  disk pressure, TCG refusal) and their fixes.
-- **`scripts/bootstrap.sh`** — idempotent SDK install.
-- **`scripts/phone.sh`** — device lifecycle and evidence commands.
+  QEMU, plus what is not feasible.
+- **`references/troubleshooting.md`** — failure modes (offline device, black screen, ANR dialogs,
+  no matching ABIs, disk pressure, snapshot errors) and their fixes.
+- **`scripts/bootstrap.sh`** — idempotent SDK install plus CLI build.
+- **`scripts/statica`** — Rust CLI wrapper (builds on first use).
+- **`scripts/phone.sh`** — bash implementation of the same lifecycle, no Rust needed.
+- **`tests/make-fixtures.sh`** — builds `hello.apk` and `crash.apk` to prove a device works.
