@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Wrapper: run the Statica Phone CLI, building it once if needed.
+#
+# Usage: statica <command> [args]      (same commands as the binary)
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+BIN=${STATICA_BIN:-$HOME/.statica/bin/statica}
+if [ ! -x "$BIN" ]; then
+  "$HERE/statica-build.sh" >/dev/null || exit 1
+  BIN=${STATICA_BIN:-$HOME/.statica/bin/statica}
+fi
+exec "$BIN" "$@"
