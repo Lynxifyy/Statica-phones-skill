@@ -2,11 +2,12 @@
 # Wrapper: run the Statica Phone CLI, building it once if needed.
 #
 # Usage: statica <command> [args]      (same commands as the binary)
+# Env:   STATICA_BIN     use an existing binary instead of building
+#        STATICA_PREFIX  where statica-build.sh installs (default ~/.statica/bin)
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-BIN=${STATICA_BIN:-$HOME/.statica/bin/statica}
-if [ ! -x "$BIN" ]; then
-  "$HERE/statica-build.sh" >/dev/null || exit 1
-  BIN=${STATICA_BIN:-$HOME/.statica/bin/statica}
+BIN=${STATICA_BIN:-}
+if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+  BIN=$("$HERE/statica-build.sh") || exit 1
 fi
 exec "$BIN" "$@"
