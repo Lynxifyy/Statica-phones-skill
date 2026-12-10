@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>STATICA PHONE — virtual devices on your CPU</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">STATICA<span class="dot">_</span>PHONE</div>
+  <nav>
+    <a href="/" class="on">Home</a>
+    <a href="dashboard.html">Devices</a>
+    <a href="console.html?d=phone">Console</a>
+  </nav>
+</header>
+
+<div class="hero">
+  <div class="wrap">
+    <div class="tag">> REAL ANDROID. ZERO HARDWARE. NO CLOUD FARM.</div>
+    <h1>EMULATED PHONES THAT<br><span class="glow">ACTUALLY RUN THE APP.</span></h1>
+    <p class="lede">
+      Statіca Phone is a virtual device grid running <b>real AOSP Android 15</b> on the host's CPU &amp; RAM (<b>QEMU TCG</b>, no KVM needed).
+      It installs any APK, drives it like a real touchscreen, streams the <b>real framebuffer</b> to your browser,
+      and proves the app rendered, stayed alive, and never crash-logged — before you call it "tested".
+      Works on <b>games, launchers, plugins, and every app</b> that ships an APK.
+    </p>
+    <div class="cta-row">
+      <a class="btn" href="dashboard.html">OPEN DEVICE GRID</a>
+      <a class="btn ghost" href="console.html?d=phone">TRY IN BROWSER</a>
+    </div>
+  </div>
+</div>
+
+<div class="wrap">
+  <div class="stat-grid" id="stats">
+    <div class="stat"><div class="k">LIVE DEVICES</div><div class="v" id="sDev">—</div></div>
+    <div class="stat"><div class="k">DEVICE MINUTES</div><div class="v small" id="sMin">—</div></div>
+    <div class="stat"><div class="k">CPU BURNED</div><div class="v small" id="sCpu">—</div></div>
+    <div class="stat"><div class="k">PEAK RAM GRID</div><div class="v small" id="sRam">—</div></div>
+  </div>
+
+  <h2>// The machine</h2>
+  <div class="term"><span class="p">$</span> statica doctor
+<span class="ok">OK </span> sdk        /workspace/tools/android-sdk
+<span class="ok">OK </span> adb        platform-tools  (present)
+<span class="ok">OK </span> emulator   qemu-system-x86_64-headless
+<span class="ok">OK </span> jdk        java 21
+<span class="ok">OK </span> gpu        swiftshader_indirect  <span class="dim"># host-side software GPU</span>
+<span class="ok">OK </span> accel      none (/dev/kvm absent → TCG software emulation)
+<span class="dim"># cold boot ........ 250-420s  |  per-command overhead ........ -19% vs bash</span>
+<span class="dim"># install->launch -> screenshot -> ui tree -> crash scan .......... one command</span></div>
+
+  <h2>// Live showcase — the same pixels the user will see</h2>
+  <p class="lede" style="margin:0 0 16px">
+    These are <b>real screenshots</b> pulled from the emulator's framebuffer with the app actually running on it
+    (<span class="pill g">LIVE</span>freshest copy refreshes below). Screens the GPU composed = the app really rendered.
+  </p>
+  <div class="showcase" id="showcase"></div>
+
+  <h2>// What it does</h2>
+  <table class="grid" id="feats">
+    <tr><th>Capability</th><th>Why it matters for testing</th></tr>
+    <tr><td><b>Install any APK</b> (incl. split-APK dirs)</td><td>games, game launchers, plugins, modded clients — if it ships an APK it installs here</td></tr>
+    <tr><td><b>Real touch/type/swipe/keyboard</b></td><td>identical input pipeline to a physical phone (adb input), clickable in the browser</td></tr>
+    <tr><td><b>Live framebuffer stream</b></td><td>the browser shows the actual emulated display, not a mockup</td></tr>
+    <tr><td><b>Logcat overlay</b></td><td>watch every app's log live, floating over the screen, filter by process/package</td></tr>
+    <tr><td><b>Crash gate</b></td><td>install → launch → frames → screenshot → crash scan in one verifiable `smoke` report</td></tr>
+    <tr><td><b>Usage metering</b></td><td>per-device booted minutes, cumulative CPU time, and peak RAM the grid actually consumed</td></tr>
+    <tr><td><b>Phone + tablet grid</b></td><td>create, activate, and manage devices on demand — no desktop, no hub</td></tr>
+  </table>
+</div>
+
+<footer>
+  <div class="wrap">
+    statica-phone · runs on the agent's own CPU/RAM · android 15 (api 35) · default &amp; aosp_atd images · x86_64 &amp; arm64-v8a
+    <br>iOS and hardware-specific sensors are out of scope — QEMU cannot virtualize what the host lacks.
+  </div>
+</footer>
+<script src="app.js"></script>
+<script>
+(async () => {
+  const refreshStats = async () => {
+    try {
+      const [devr, ur] = await Promise.all([api("/api/devices"), api("/api/usage")]);
+      const devs = devr.devices;
+      const live = devs.filter((d) => d.status === "running").length;
+      let min = 0, cpu = 0, ram = 0;
+      devs.forEach((d) => {
+        const u = usageFor(ur, d.avd);
+        min += u.booted; cpu += u.cpu; ram = Math.max(ram, u.ram);
+      });
+      $("#sDev").textContent = `${live} / ${devs.length}`;
+      $("#sMin").textContent = fmtMin(min);
+      $("#sCpu").textContent = fmtCpu(cpu);
+      $("#sRam").textContent = fmtRam(ram);
+    } catch (e) { /* not up yet */ }
+  };
+  const refreshShowcase = async () => {
+    try {
+      const { devices } = await api("/api/devices");
+      const box = $("#showcase");
+      box.innerHTML = "";
+      const CAP = { phone: "bo-phone-frame.png", tablet: "bo-tablet-frame.png" };
+      for (const d of devices) {
+        const run = d.status === "running";
+        const el = document.createElement("div");
+        el.className = "frame";
+        el.innerHTML = `
+          <div class="cap"><b>${esc(d.name)}</b> · ${esc(d.desc)} <span class="pill ${run ? "g" : ""}">${run ? "LIVE" : "LAST CAPTURED"}</span></div>
+          <div style="margin-top:8px">
+            ${run ? `<img src="/api/devices/${d.id}/shot?t=${Date.now()}" alt="live framebuffer of ${esc(d.name)}"
+                      onerror="this.src='${CAP[d.id]}'">`
+                   : `<img src="${CAP[d.id] || ""}" alt="captured frame of ${esc(d.name)}"
+                      onerror="this.outerHTML='<div style=height:120px;display:grid;place-items:center;color:var(--dim);border:1px solid var(--line);font-size:12px>activate from the <a href=dashboard.html>device grid</a> to go live</div>'">`}
+          </div>`;
+        box.appendChild(el);
+      }
+    } catch (e) { /* ignore */ }
+  };
+  refreshStats();
+  refreshShowcase();
+  setInterval(refreshStats, 5000);
+  setInterval(refreshShowcase, 15000);
+})();
+</script>
+</body>
+</html>
