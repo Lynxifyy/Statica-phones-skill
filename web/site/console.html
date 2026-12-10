@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>STATICA PHONE — browser console</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">STATICA<span class="dot">_</span>PHONE</div>
+  <nav>
+    <a href="/">Home</a>
+    <a href="dashboard.html">Devices</a>
+    <a href="console.html" class="on">Console</a>
+  </nav>
+</header>
+
+<div class="wrap">
+  <h2>// Live console <span id="devLabel" class="pill" style="margin-left:8px">—</span></h2>
+  <p class="lede" style="margin:0 0 6px;max-width:820px">
+    Real framebuffer streamed from the emulator. Click the screen to tap; use the keys to drive it.
+    The black terminal strip overlays the app's <b>live logcat</b> on screen — proof of every app that runs.
+  </p>
+  <div class="console-grid">
+    <div>
+      <div id="screen">
+        <img id="stream" data-live="1" alt="streaming…" src="">
+        <div style="position:absolute;top:8px;right:8px;z-index:6;background:rgba(0,8,14,.7);border:1px solid var(--green);color:var(--green);font-size:10px;padding:2px 8px;pointer-events:none">LIVE · poll ~8s</div>
+        <div id="logOverlay" class="min"><div class="bar" style="pointer-events:auto;cursor:pointer" id="overlayBar">
+          <b style="color:var(--green);font-size:11px">LOGCAT ▾</b><span style="color:var(--dim)">livelog</span>
+        </div><div id="overlayBody"></div></div>
+      </div>
+      <div class="kbd" style="border:1px solid var(--line);border-top:none">
+        <button class="key" data-k="3">HOME</button>
+        <button class="key" data-k="4">BACK</button>
+        <button class="key" data-k="187">RECENTS</button>
+        <button class="key" data-k="66">ENTER</button>
+        <button class="key" data-k="224">POWER</button>
+        <button class="key" data-k="26">WAKE</button>
+        <button class="key" data-k="82">UNLOCK</button>
+        <button class="key" data-k="24">VOL+</button>
+        <button class="key" data-k="25">VOL−</button>
+        <span style="color:var(--dim);font-size:12px;align-self:center">click harder = <b>long association is the same as physical press</b></span>
+      </div>
+    </div>
+
+    <aside style="display:flex;flex-direction:column;gap:14px">
+      <div class="log-panel">
+        <div class="bar">
+          <b style="color:var(--green);letter-spacing:1px">LOGCAT</b>
+        </div>
+        <div class="bar">
+          <input id="logFilter" placeholder="filter process / package / text…" value="">
+          <button class="btn ghost" id="logClear" style="padding:6px 10px;font-size:11px">CLEAR</button>
+        </div>
+        <div id="logView"></div>
+        <div class="kbd">
+          <select id="appSelect" style="background:#05080f;border:1px solid var(--line);color:var(--fg);font-family:var(--mono);font-size:12px;flex:1">
+            <option value="">— filter by app —</option>
+          </select>
+        </div>
+      </div>
+
+      <form class="row" id="launchForm">
+        <input id="pkg" placeholder="package, e.g. com.chimerateam.offsetextractor">
+        <button class="btn ghost" type="submit" style="padding:8px 12px">LAUNCH</button>
+      </form>
+      <form class="row" id="installForm">
+        <input type="file" id="apkFile" accept=".apk" style="min-width:0;flex:1">
+        <button class="btn ghost" type="submit" style="padding:8px 12px">INSTALL APK</button>
+      </form>
+      <div id="msg" class="term" style="margin:0;font-size:12px"><span class="p">$</span> ready.</div>
+    </aside>
+  </div>
+</div>
+
+<script src="app.js"></script>
+<script>
+const params = new URLSearchParams(location.search);
+let DEV = params.get("d") || "phone";
+let logBuf = [];
+
+const $msg = (s) => { $("#msg").innerHTML = `<span class="p">$</span> ${s}`; };
+
+async function init() {
+  const { devices } = await api("/api/devices");
+  const d = devices.find((x) => x.id === DEV) || devices[0];
+  DEV = d.id;
+  $("#devLabel").textContent = `${d.name} · ${d.desc} ${d.status}`;
+  if (d.status === "running") {
+    $("#stream").src = `/api/devices/${DEV}/shot?t=${Date.now()}`;
+    $msg(`streaming <span class="ok">${DEV}</span> — live framebuffer`);
+  } else {
+    $msg(`device <span class="amber" style="color:var(--amber)">${DEV}</span> is stopped — activate it in the <a href="dashboard.html">device grid</a>, then reload`);
+  }
+  pollLog();
+  setInterval(pollLog, 2500);
+  setInterval(() => {
+    if ($("#stream").dataset.live) $("#stream").src = `/api/devices/${DEV}/shot?t=${Date.now()}`;
+  }, 8000);
+}
+
+async function pollLog() {
+  try {
+    const { lines } = await api(`/api/devices/${DEV}/logcat.lines?lines=250`);
+    const arr = lines.split("\n").filter(Boolean);
+    logBuf = arr.slice(-400);
+    const flt = $("#logFilter").value.toLowerCase();
+    const shown = logBuf.filter((l) => !flt || l.toLowerCase().includes(flt));
+    $("#logView").textContent = shown.join("\n");
+    $("#logView").scrollTop = $("#logView").scrollHeight;
+    const over = logBuf.slice(-8).filter((l) => !flt || l.toLowerCase().includes(flt));
+    $("#overlayBody").textContent = over.join("\n");
+    $("#appSelect").innerHTML = '<option value="">— filter by app —</option>' +
+      appList(logBuf).map((a) => `<option>${a}</option>`).join("");
+  } catch (e) { /* device off */ }
+}
+
+function appList(buf) {
+  const set = new Set();
+  for (const l of buf) {
+    const m = l.match(/\s(\d+)\s+\d+\s+[A-Z]\s+([A-Za-z0-9_.]+):/) || l.match(/^\d{2}-\d{2} \d\d:\d\d:\d\d\.\d+\s+\d+\s+(\S+)/);
+    if (m) set.add(m[1]);
+  }
+  return [...set].sort().slice(0, 40);
+}
+
+$("#logFilter").addEventListener("input", pollLog);
+$("#logClear").addEventListener("click", async () => {
+  await postDevice(DEV, "logcat.clear").catch(() => {});
+  logBuf = []; pollLog();
+});
+$("#overlayBar").addEventListener("click", () => $("#logOverlay").classList.toggle("min"));
+
+$("#stream").addEventListener("click", async (e) => {
+  const r = e.target.getBoundingClientRect();
+  const x = ((e.clientX - r.left) / r.width) * 100;
+  const y = ((e.clientY - r.top) / r.height) * 100;
+  await postDevice(DEV, "tap", { x, y }).catch((er) => $msg(`tap failed: ${er.message}`));
+});
+
+$$(".key").forEach((b) => b.addEventListener("click", () => postDevice(DEV, "key", { key: b.dataset.k })));
+$("#launchForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const pkg = $("#pkg").value.trim();
+  if (!pkg) return;
+  $msg(`launching ${pkg}`);
+  const r = await postDevice(DEV, "launch", { package: pkg });
+  $msg(`launch → <span class="ok">${esc(r.out || "ok")}</span>`);
+});
+$("#installForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = $("#apkFile").files[0];
+  if (!f) return;
+  $msg(`installing ${f.name} (${(f.size / 1048576).toFixed(1)} MB)…`);
+  const r = await fetch(`/api/devices/${DEV}/install`, {
+    method: "POST",
+    headers: { "X-Filename": encodeURIComponent(f.name) },
+    body: await f.arrayBuffer(),
+  }).then((x) => x.json());
+  $msg(r.ok ? `installed <span class="ok">${r.package}</span>` : `install failed`);
+  $("#pkg").value = r.package || "";
+});
+
+init();
+</script>
+</body>
+</html>

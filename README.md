@@ -107,6 +107,46 @@ silently.
 - Quick-boot snapshots are opt-in (`up --snapshot`) and unsupported on overlayfs: the emulator logs
   `Length mismatch ... device 'ram'` and cold boots.
 
+## Web control plane + showcase site
+
+`web/server.py` is a stdlib-only HTTP server that serves both an advertising/showcase site and the
+same device layer over HTTP, so a human opens a browser instead of a terminal:
+
+```
+python3 server.py --port 12000     # then open http://localhost:12000
+```
+
+| Route | What it does |
+| --- | --- |
+| `/` (site) | Marketing/showcase page with a terminal theme, live stats, and real framebuffer captures of a real app running on the emulated phone and tablet |
+| `dashboard.html` | Device grid: create, activate ("cold-boot now"), stop, wipe; live CPU/RAM tracking; live framebuffer per running device |
+| `console.html?d=phone` | Browser console: real-time framebuffer, click-to-tap, swipe/type, HOME/BACK/RECENTS keys, live logcat overlay, install-APK and launch boxes |
+| `/api/devices` | Registry REST: create/activate/deactivate/wipe, plus `shot` (PNG frame), `stream.mjpg` (MJPEG feed), `logcat.lines`, `logcat.clear`, `ui`, `tap` |
+
+API responses are JSON; frames are real PNGs pulled from each guest's framebuffer (`screencap -p`);
+usage rows show the host time the device burned. The showcase site ships with real captures
+(`web/site/bo-phone-frame.png`, `web/site/bo-tablet-frame.png`) taken from the Bedrock Offset
+Extractor APK (com.chimerateam.offsetextractor) actually running on each AVD.
+
+## Performance: what "fast" means here
+
+This host runs QEMU **TCG** (`-accel off`) — there is no `/dev/kvm`, so the guest is a pure
+software translation loop. Numbers observed on a 4-vCPU Debian container (Honest, not marketing):
+
+| Step | TCG reality |
+| --- | --- |
+| Cold boot to `sys.boot_completed` | ~4–7 min first boot (dex compile); ~3–4 min warm |
+| Reboot (guest restart) | ~2–3 min |
+| APK install (8 MB) | ~1 min single-guest, much slower under load |
+| First launch of an activity | ~20–60 s; first frame up to ~2–3 min on a loaded host |
+| `screencap -p` frame | ~5–10 s each (frame is the guest composing via SwiftShader) |
+| Live stream | real frames, but ~0.1–0.2 fps — a slide deck, not 60 Hz |
+
+The skill fights back with the cheap wins: `-no-boot-anim`, animations set to 0,
+`hide_error_dialogs=1`, SwiftShader compositor (GPU off ⇒ black framebuffer), keeping the AVD data
+partition warm, and running one device at a time. A "500ms boot" needs KVM or cloud hardware —
+on this host it is **not physically reachable**, and that is stated plainly rather than faked.
+
 ## Limitations
 
 - No Play Store login, no real telephony/SMS/camera/NFC.
