@@ -1,0 +1,595 @@
+#!/usr/bin/env python3
+"""Statica Phone control plane + live device gateway.
+
+A stdlib-only HTTP server exposing:
+  * the marketing/showcase site (web/site/)
+  * a REST API to create, activate, deactivate, and drive emulated phones/tablets
+  * a live MJPEG screencap stream per device (real pixels from the guest)
+  * click/key/text passthrough so a browser can fully operate a device
+  * a live logcat overlay stream per device, with app filtering
+  * usage tracking per device (booted minutes, cumulative CPU time, peak RAM)
+
+Run:  python3 server.py [--port 12000] [--bind 0.0.0.0]
+Env:  ANDROID_HOME, STATICA_HOME (state dir, default ~/.statica)
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Optional
+
+ROOT = Path(__file__).resolve().parent
+SITE = ROOT / "site"
+DATA = ROOT / "data"
+DEVICES_FILE = DATA / "devices.json"
+USAGE_FILE = DATA / "usage.json"
+LOG_BUF = {}          # serial -> deque of logcat lines
+LOG_LOCKS = {}
+
+ANDROID_HOME = Path(os.environ.get("ANDROID_HOME", os.environ.get("ANDROID_SDK_ROOT", str(Path.home() / ".statica/sdk"))))
+ADB = ANDROID_HOME / "platform-tools" / "adb"
+EMULATOR = ANDROID_HOME / "emulator" / "emulator"
+AVDMANAGER = ANDROID_HOME / "cmdline-tools" / "latest" / "bin" / "avdmanager"
+STATE = Path(os.environ.get("STATICA_STATE", str(Path.home() / ".statica/run")))
+ANDROID_AVD_HOME = Path(os.environ.get("ANDROID_AVD_HOME", str(Path.home() / ".android/avd")))
+
+PORT = int(os.environ.get("STATICA_WEB_PORT", "12000"))
+TCG_ENV = dict(os.environ)
+TCG_ENV["ANDROID_I_WANT_MY_TCG"] = "yes"
+
+PROFILES = {
+    "phone":  {"avd": "statica-phone",   "port": 5554, "profile": "pixel_6",      "memory": 2048, "cores": 2, "desc": "Pixel 6 · 1080x2400"},
+    "tablet": {"avd": "statica-tablet",  "port": 5556, "profile": "pixel_tablet", "memory": 3072, "cores": 2, "desc": "Pixel Tablet · 2560x1600"},
+}
+
+_lock = threading.Lock()
+
+
+def log(msg: str) -> None:
+    print(f"[statica-web] {msg}", flush=True)
+
+
+def sh(args, timeout=20, env=None):
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+    except FileNotFoundError:
+        return 127, f"not found: {args[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "timeout"
+
+
+# ---------------------------------------------------------------- registry
+def load_devices() -> dict:
+    if DEVICES_FILE.exists():
+        try:
+            return json.loads(DEVICES_FILE.read_text())
+        except Exception:
+            pass
+    # seed from built-in profiles
+    now = time.time()
+    devices = {}
+    for did, p in PROFILES.items():
+        devices[did] = {
+            "id": did, "type": did, "name": did.capitalize(), "avd": p["avd"],
+            "port": p["port"], "profile": p["profile"], "memory": p["memory"],
+            "cores": p["cores"], "desc": p["desc"], "status": "stopped",
+            "created_at": now, "last_active": None,
+        }
+    save_devices(devices)
+    return devices
+
+
+def save_devices(devices: dict) -> None:
+    DATA.mkdir(parents=True, exist_ok=True)
+    tmp = DEVICES_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(devices, indent=2))
+    tmp.replace(DEVICES_FILE)
+
+
+def device(did: str) -> Optional[dict]:
+    return load_devices().get(did)
+
+
+def serial_of(d: dict) -> str:
+    return f"emulator-{d['port']}"
+
+
+def adb(d, *args):
+    return sh([str(ADB), "-s", serial_of(d), *map(str, args)], timeout=60)
+
+
+def is_running(d) -> bool:
+    rc, out = sh(["pgrep", "-f", rf"qemu.*-avd {d['avd']}\b"], timeout=10)
+    return rc == 0
+
+
+def is_booted(d) -> bool:
+    rc, out = adb(d, "shell", "getprop", "sys.boot_completed")
+    return rc == 0 and out.strip() == "1"
+
+
+_status_cache = {}
+_status_ttl = 5.0
+
+
+def device_status(d) -> str:
+    if d is None:
+        return "stopped"
+    now = time.time()
+    key = d.get("avd") or id(d)
+    hit = _status_cache.get(key)
+    if hit and now - hit[1] < _status_ttl:
+        return hit[0]
+    if not is_running(d):
+        st = "stopped"
+    elif is_booted(d):
+        st = "running"
+    else:
+        st = "booting"
+    _status_cache[key] = (st, now)
+    return st
+
+
+# ---------------------------------------------------------------- create / activate
+def create_device(did: str, typ: str, memory: Optional[int] = None, cores: Optional[int] = None) -> dict:
+    p = PROFILES.get(typ)
+    if not p:
+        raise ValueError(f"unknown device type {typ!r}")
+    avd = p["avd"]
+    with _lock:
+        rc, out = sh([str(AVDMANAGER), "create", "avd", "-n", avd, "-k",
+                      f"system-images;android-35;default;x86_64", "-d", p["profile"]],
+                     timeout=180, env=TCG_ENV)
+    if rc != 0 and "already exists" not in out:
+        sh([str(AVDMANAGER), "delete", "avd", "-n", avd], env=TCG_ENV)
+        rc, out = sh([str(AVDMANAGER), "create", "avd", "-n", avd, "-k",
+                      f"system-images;android-35;default;x86_64", "-d", p["profile"]],
+                     timeout=180, env=TCG_ENV)
+    cfg = ANDROID_AVD_HOME / f"{avd}.avd" / "config.ini"
+    if cfg.exists():
+        fix_gpu_config(cfg, memory or p["memory"])
+    dev = {
+        "id": did, "type": typ, "name": p["desc"].split("·")[0].strip(), "avd": avd,
+        "port": p["port"], "profile": p["profile"], "memory": memory or p["memory"],
+        "cores": cores or p["cores"], "desc": p["desc"], "status": "stopped",
+        "created_at": time.time(), "last_active": None,
+    }
+    devices = load_devices()
+    devices[did] = dev
+    save_devices(devices)
+    return dev
+
+
+def fix_gpu_config(cfg: Path, memory: int) -> None:
+    raw = cfg.read_text()
+    for k, v in [("hw.gpu.enabled", "yes"), ("hw.gpu.mode", "swiftshader_indirect"),
+                 ("hw.keyboard", "yes"), ("hw.mainKeys", "no"), ("hw.ramSize", str(memory))]:
+        if re.search(rf"^{re.escape(k)}\s*=", raw, re.M):
+            raw = re.sub(rf"^{re.escape(k)}\s*=.*$", f"{k}={v}", raw, flags=re.M)
+        else:
+            raw += f"\n{k}={v}"
+    cfg.write_text(raw)
+
+
+def activate(did: str) -> dict:
+    dev = device(did)
+    if dev is None:
+        raise ValueError(f"no device {did}")
+    if is_running(dev):
+        dev["status"] = device_status(dev)
+        save_devices(load_devices())
+        return dev
+    STATE.mkdir(parents=True, exist_ok=True)
+    out = STATE / f"emulator-{dev['port']}.log"
+    cmd = [str(EMULATOR), "-avd", dev["avd"], "-no-window", "-gpu", "swiftshader_indirect",
+           "-no-boot-anim", "-no-audio", "-accel", "off", "-port", str(dev["port"]),
+           "-no-snapshot-save", "-memory", str(dev["memory"]), "-cores", str(dev["cores"]),
+           "-wipe-data" if dev.get("wipe") else "-no-snapshot"]
+    dev["wipe"] = False
+    log(f"activating {did}: {' '.join(x for x in cmd if x != '-no-snapshot')}")
+    with open(out, "w") as f:
+        f.write(" ".join(cmd) + "\n")
+        f.flush()
+        subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, env=TCG_ENV,
+                         start_new_session=True)
+    dev["status"] = "booting"
+    dev["last_active"] = time.time()
+    devices = load_devices()
+    devices[did] = dev
+    save_devices(devices)
+    mark_session_start(dev)
+    return dev
+
+
+def deactivate(did: str) -> dict:
+    dev = device(did)
+    if dev is None:
+        raise ValueError(f"no device {did}")
+    adb(dev, "emu", "kill")
+    mark_session_stop(dev)
+    dev["status"] = "stopped"
+    devices = load_devices()
+    devices[did] = dev
+    save_devices(devices)
+    return dev
+
+
+# ---------------------------------------------------------------- usage tracking
+def load_usage() -> dict:
+    if USAGE_FILE.exists():
+        try:
+            return json.loads(USAGE_FILE.read_text())
+        except Exception:
+            pass
+    return {}
+
+
+def save_usage(u: dict) -> None:
+    DATA.mkdir(parents=True, exist_ok=True)
+    tmp = USAGE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(u, indent=2))
+    tmp.replace(USAGE_FILE)
+
+
+CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+
+
+def proc_stats(d) -> Optional[dict]:
+    """Return {pid, cpu_sec, rss_kb} for the qemu process of this device."""
+    rc, pids = sh(["pgrep", "-f", rf"qemu.*-avd {d['avd']}\b"], timeout=10)
+    if rc != 0:
+        return None
+    pid = pids.strip().splitlines()[0]
+    try:
+        stat = open(f"/proc/{pid}/stat").read()
+        status = open(f"/proc/{pid}/status").read()
+    except Exception:
+        return None
+    m = re.search(r"\)\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(\d+)\s+(\d+)", stat)
+    if not m:
+        return None
+    utime, stime = int(m.group(1)), int(m.group(2))
+    hwm = re.search(r"VmHWM:\s+(\d+)\s+kB", status)
+    return {"pid": int(pid), "cpu_sec": (utime + stime) / CLK_TCK,
+            "rss_kb": int(hwm.group(1)) if hwm else 0}
+
+
+_sessions = {}  # avd -> {start, log_start}  wall-clock minutes on device
+
+
+def mark_session_start(d) -> None:
+    key = d["avd"]
+    if key not in _sessions:
+        _sessions[key] = {"start": time.time()}
+    _sessions[key]["log_start"] = time.time()
+
+
+def mark_session_stop(d) -> None:
+    key = d["avd"]
+    if key not in _sessions:
+        return
+    u = load_usage()
+    rec = u.setdefault(key, {"minutes": 0.0, "cpu_sec": 0.0, "peak_ram_kb": 0})
+    rec["minutes"] += (time.time() - _sessions[key]["log_start"]) / 60.0
+    save_usage(u)
+    del _sessions[key]
+
+
+def _usage_loop(stop: threading.Event) -> None:
+    """Every 5 s: accumulate uptime while a device is running and CPU/RAM deltas."""
+    last_cpu: dict[str, float] = {}
+    while not stop.is_set():
+        try:
+            for dev in load_devices().values():
+                st = proc_stats(dev)
+                key = dev["avd"]
+                u = load_usage()
+                rec = u.setdefault(key, {"minutes": 0.0, "cpu_sec": 0.0, "peak_ram_kb": 0})
+                prev = last_cpu.get(key)
+                if st is not None:
+                    rec["cpu_sec"] += 0 if prev is None else max(0.0, st["cpu_sec"] - prev)
+                    rec["peak_ram_kb"] = max(rec["peak_ram_kb"], st["rss_kb"])
+                    last_cpu[key] = st["cpu_sec"]
+                save_usage(u)
+        except Exception:
+            pass
+        time.sleep(5)
+
+
+# ---------------------------------------------------------------- logcat buffer
+def logcat_tail(d, lines=500):
+    rc, out = adb(d, "logcat", "-d", "-v", "time")
+    if rc != 0:
+        return ""
+    return "\n".join(out.splitlines()[-lines:])
+
+
+def logcat_stream(did: str):
+    """Generator yielding logcat lines for a device, one line at a time."""
+    dev = device(did)
+    if dev is None:
+        return
+    adb(dev, "logcat", "-c")
+    proc = subprocess.Popen([str(ADB), "-s", serial_of(dev), "logcat", "-v", "time"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+    try:
+        for line in proc.stdout:
+            if not line or not line.strip():
+                continue
+            yield line.rstrip("\n")
+    finally:
+        proc.terminate()
+
+
+# ---------------------------------------------------------------- screencap streaming
+def screencap_png(d) -> Optional[bytes]:
+    p = subprocess.run([str(ADB), "-s", serial_of(d), "exec-out", "screencap", "-p"],
+                       capture_output=True, timeout=60)
+    if p.returncode != 0 or len(p.stdout) < 1000:
+        return None
+    return p.stdout
+
+
+def tap_input(d, x: int, y: int) -> None:
+    adb(d, "shell", "input", "tap", str(int(x)), str(int(y)))
+
+
+callbacks = {}
+
+
+def register_control(key: str, fn) -> None:
+    callbacks[key] = fn
+
+
+# ---------------------------------------------------------------- HTTP plumbing
+MIME = {
+    ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8", ".png": "image/png",
+    ".jpg": "image/jpeg", ".svg": "image/svg+xml", ".ico": "image/x-icon",
+    ".woff2": "font/woff2", ".json": "application/json", ".mp4": "video/mp4",
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "StaticaWeb/1.0"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body, ctype="text/plain; charset=utf-8", headers=None):
+        if isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, default=str), "application/json; charset=utf-8")
+
+    def _serve_file(self, path: Path):
+        if path.is_dir():
+            path = path / "index.html"
+        if not path.is_file():
+            self._send(404, "not found")
+            return
+        ct = MIME.get(path.suffix.lower(), "application/octet-stream")
+        body = path.read_bytes()
+        self._send(200, body, ct)
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        path = u.path.rstrip("/") or "/"
+
+        # ---- static site
+        if not path.startswith("/api/"):
+            if path == "/":
+                self._serve_file(SITE / "index.html")
+            else:
+                self._serve_file(SITE / path.lstrip("/"))
+            return
+
+        parts = path.split("/")                    # /api/...
+        if parts[1] == "api":
+            if len(parts) == 2 and parts[1:2] == ["api"]:
+                self._json({"ok": True, "service": "statica"})
+                return
+            if len(parts) == 3 and parts[2] == "devices":
+                devs = []
+                for d in load_devices().values():
+                    d = dict(d)
+                    d["status"] = device_status(d)
+                    devs.append(d)
+                self._json({"devices": devs})
+                return
+            if len(parts) == 3 and parts[2] == "usage":
+                self._json({**load_usage(), "_meta": {"clk_tck": CLK_TCK}})
+                return
+            if len(parts) >= 4 and parts[2] == "devices":
+                did = parts[3]
+                if len(parts) == 4:                 # /api/devices/<id>
+                    d = device(did)
+                    if d:
+                        d = dict(d); d["status"] = device_status(d)
+                    self._json(d or {"error": "no such device"}, 200 if d else 404)
+                    return
+                what = parts[4]
+                if what == "status":
+                    d = device(did)
+                    if not d:
+                        self._json({"error": "no such device"}, 404); return
+                    self._json({"id": did, "status": device_status(d)})
+                elif what == "shot":
+                    d = device(did)
+                    if not d:
+                        self._send(404, "no such device"); return
+                    png = screencap_png(d)
+                    if png is None:
+                        self._send(503, "no frame yet")
+                    else:
+                        self._send(200, png, "image/png", {"Cache-Control": "no-store"})
+                    return
+            if len(parts) >= 5 and parts[2] == "devices":
+                did, what = parts[3], parts[4]
+                d = device(did)
+                if not d:
+                    self._json({"error": "no such device"}, 404); return
+                if what == "stream.mjpg":
+                    self._mjpg(d)
+                elif what == "logcat.lines":
+                    self._json({"lines": logcat_tail(d, int(q.get("lines", ["200"])[0]))})
+                else:
+                    self._json({"error": "unknown api"}, 404)
+                return
+        self._send(404, "not found")
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        parts = u.path.rstrip("/").split("/")       # /api/...
+        if len(parts) < 5 or parts[1] != "api" or parts[2] != "devices":
+            self._send(404, "not found"); return
+        did, what = parts[3], parts[4]
+        d = device(did)
+        if not d:
+            self._json({"error": "no such device"}, 404); return
+        ln = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(ln) if ln else b""
+        if what == "logcat.clear":
+            adb(d, "logcat", "-c")
+            self._json({"ok": True})
+        elif what == "activate":
+            self._json(activate(did))
+        elif what == "deactivate":
+            self._json(deactivate(did))
+        elif what == "wipe":
+            dev["wipe"] = True
+            devices = load_devices(); devices[did] = dev; save_devices(devices)
+            self._json({"ok": True, "note": "will wipe data on next activation"})
+        elif what == "create":
+            typ = q.get("type", ["phone"])[0]
+            try:
+                dev = create_device(did, typ)
+                self._json(dev)
+            except ValueError as e:
+                self._json({"error": str(e)}, 400)
+        elif what == "tap":
+            try:
+                data = json.loads(body or b"{}")
+                # normalized 0..1 coordinates
+                scr = screen_size(d)
+                x, y = data["x"] / 100.0 * scr[0], data["y"] / 100.0 * scr[1]
+                tap_input(d, x, y)
+                self._json({"ok": True})
+            except Exception as e:
+                self._json({"error": str(e)}, 400)
+        elif what == "key":
+            data = json.loads(body or b"{}")
+            adb(d, "shell", "input", "keyevent", str(data.get("key", 4)))
+            self._json({"ok": True})
+        elif what == "swipe":
+            data = json.loads(body or b"{}")
+            scr = screen_size(d)
+            x1 = data.get("x1", 50) / 100.0 * scr[0]; y1 = data.get("y1", 50) / 100.0 * scr[1]
+            x2 = data.get("x2", 50) / 100.0 * scr[0]; y2 = data.get("y2", 50) / 100.0 * scr[1]
+            adb(d, "shell", "input", "swipe", str(int(x1)), str(int(y1)), str(int(x2)), str(int(y2)))
+            self._json({"ok": True})
+        elif what == "text":
+            data = json.loads(body or b"{}")
+            adb(d, "shell", "input", "text", urllib.parse.quote(data.get("text", "")))
+            self._json({"ok": True})
+        elif what == "launch":
+            data = json.loads(body or b"{}")
+            pkg = data.get("package", "")
+            rc, out = sh([str(ADB), "-s", serial_of(d), "shell", "monkey", "-p", pkg,
+                          "-c", "android.intent.category.LAUNCHER", "1"], timeout=60)
+            self._json({"ok": rc == 0, "out": out.splitlines()[-1] if out else ""})
+        elif what == "install":
+            pkg = self._install_apk(d, body, self.headers.get("X-Filename", "app.apk"))
+            self._json({"ok": bool(pkg), "package": pkg} if pkg else {"error": "install failed"}, 200 if pkg else 400)
+        else:
+            self._json({"error": "unknown api"}, 404)
+
+    def _install_apk(self, d, body: bytes, filename: str) -> Optional[str]:
+        apk = DATA / f"upload-{int(time.time())}.apk"
+        apk.write_bytes(body)
+        rc, out = sh([str(ADB), "-s", serial_of(d), "install", "-r", "-g", "-t", str(apk)], timeout=120)
+        apk.unlink(missing_ok=True)
+        if rc != 0 or "Success" not in out:
+            return None
+        r = sh([str(ADB), "-s", serial_of(d), "shell", "pm", "list", "packages", "-3"])
+        return (r[1].split("package:")[-1].strip() if r[0] == 0 else None)
+
+    def _mjpg(self, d):
+        log(f"mjpg start for {d.get('id')}")
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=stframe")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+        while is_running(d):
+            png = screencap_png(d)
+            if png:
+                try:
+                    self.wfile.write(b"--stframe\r\nContent-Type: image/png\r\nContent-Length: " +
+                                     str(len(png)).encode() + b"\r\n\r\n")
+                    self.wfile.write(png)
+                    self.wfile.write(b"\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    break
+            else:
+                time.sleep(2)
+
+
+
+def screen_size(d):
+    rc, out = adb(d, "shell", "wm", "size")
+    if rc == 0:
+        m = re.search(r"(\d+)x(\d+)", out)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    return 1080, 2400
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=PORT)
+    ap.add_argument("--bind", default="0.0.0.0")
+    args = ap.parse_args()
+    DATA.mkdir(parents=True, exist_ok=True)
+    load_devices()
+    stop = threading.Event()
+    threading.Thread(target=_usage_loop, args=(stop,), daemon=True).start()
+    httpd = ThreadingHTTPServer((args.bind, args.port), Handler)
+    log(f"listening on http://{args.bind}:{args.port}")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+
+
+if __name__ == "__main__":
+    main()
