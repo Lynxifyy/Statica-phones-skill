@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>STATICA PHONE — device grid</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">STATICA<span class="dot">_</span>PHONE</div>
+  <nav>
+    <a href="/">Home</a>
+    <a href="dashboard.html" class="on">Devices</a>
+    <a href="console.html?d=phone">Console</a>
+  </nav>
+</header>
+
+<div class="wrap">
+  <h2>// Device grid</h2>
+  <p class="lede" style="margin:0 0 8px">
+    Activate a device and it cold-boots a real AOSP 15 emulator on this host. The grid tracks everything the grid actually used.
+  </p>
+
+  <div id="grid"></div>
+
+  <h2 style="margin-top:32px">// Pool usage</h2>
+  <table class="grid" id="usageTable">
+    <thead><tr><th>Device</th><th>Booted</th><th>CPU burned</th><th>Peak RAM</th></tr></thead>
+    <tbody></tbody>
+  </table>
+</div>
+
+<script src="app.js"></script>
+<script>
+let polling = 3000;
+
+async function render() {
+  let devs, usage;
+  try {
+    const [dr, ur] = await Promise.all([api("/api/devices"), api("/api/usage")]);
+    devs = dr.devices; usage = ur;
+  } catch (e) {
+    $("#grid").innerHTML = `<div class="term"><span class="p">$</span> statica web <span class="err">offline — ${esc(e.message)}</span></div>`;
+    return;
+  }
+  const grid = $("#grid");
+  grid.innerHTML = "";
+  for (const d of devs) {
+    const st = d.status || "stopped";
+    const u = usageFor(usage, d.avd);
+    let extra = "";
+    if (st === "booting") extra = `<span class="pill" style="color:var(--amber)">cold boot in progress · first render ~5-8m under TCG</span>`;
+    if (st === "stopped" && d.wipe_pending) extra = `<span class="pill" style="color:var(--amber)">will wipe data on next boot</span>`;
+    const card = document.createElement("div");
+    card.className = `card ${st === "running" ? "running" : ""}`;
+    card.id = `card-${d.id}`;
+    card.innerHTML = `
+      <div class="hd">
+        <span class="type">${esc(d.type)}</span><b>${esc(d.name)}</b>
+        <span class="status ${statusClass(st)}">${st}</span>
+      </div>
+      <div class="meta">
+        ${esc(d.desc)} · api 35 · default · x86_64 · mem ${d.memory}MB · ${d.cores}vCPU
+      </div>
+      <div class="usage">
+        <div><div class="u0">booted</div><div class="u1">${fmtMin(u.booted)}</div></div>
+        <div><div class="u0">cpu</div><div class="u1">${fmtCpu(u.cpu)}</div></div>
+        <div><div class="u0">peak ram</div><div class="u1">${fmtRam(u.ram)}</div></div>
+      </div>
+      <div class="screen">
+        ${st === "running"
+          ? `<img data-live="${d.id}" src="/api/devices/${d.id}/shot?t=${Date.now()}" alt="live framebuffer"
+                  onerror="this.outerHTML='<span style=color:var(--amber);font-size:12px>waiting for first frame…</span>'">`
+          : `<div style="height:110px;display:grid;place-items:center;color:var(--dim);border:1px solid var(--line);font-size:12px">
+               <img src="/api/devices/${d.id}/shot" style="display:none" onload="this.style.display='block';this.style.width='100%'" onerror="this.outerHTML=''">
+               ${esc(d.avd)}
+             </div>`}
+      </div>
+      <div class="actions">
+        <button class="btn" data-a="activate" ${st === "running" || st === "booting" ? "disabled" : ""}>▶ ACTIVATE</button>
+        <button class="btn red" data-a="deactivate" ${st === "stopped" ? "disabled" : ""}>■ STOP</button>
+        <button class="btn ghost" data-a="wipe" ${st !== "stopped" ? "disabled" : ""}>CLEAN BOOT</button>
+        <a class="btn ghost" href="console.html?d=${d.id}" ${st === "stopped" ? "style=pointer-events:none;opacity:.4" : ""}>OPEN CONSOLE</a>
+      </div>
+      ${extra}
+    `;
+    $$(".btn[data-a]", card).forEach((b) => b.addEventListener("click", async () => {
+      const a = b.dataset.a;
+      b.disabled = true;
+      try {
+        if (a === "activate") await postDevice(d.id, "activate");
+        if (a === "deactivate") await postDevice(d.id, "deactivate");
+        if (a === "wipe") { await api(`/api/devices/${d.id}/wipe`, { method: "POST" }); }
+      } catch (e) { alert(e.message); }
+      render();
+    }));
+    grid.appendChild(card);
+  }
+
+  const tbody = $("tbody", $("#usageTable"));
+  tbody.innerHTML = "";
+  let tot = { min: 0, cpu: 0, ram: 0 };
+  for (const d of devs) {
+    const u = usageFor(usage, d.avd);
+    tot.min += u.booted; tot.cpu += u.cpu; tot.ram = Math.max(tot.ram, u.ram);
+    tbody.insertAdjacentHTML("beforeend",
+      `<tr><td>${esc(d.name)}</td><td>${fmtMin(u.booted)}</td><td>${fmtCpu(u.cpu)}</td><td>${fmtRam(u.ram)}</td></tr>`);
+  }
+  tbody.insertAdjacentHTML("beforeend",
+    `<tr style="color:var(--green)"><td><b>HOST TOTAL</b></td><td>${fmtMin(tot.min)}</td><td>${fmtCpu(tot.cpu)}</td><td>${fmtRam(tot.ram)}</td></tr>`);
+}
+
+function updateShots() {
+  $$("img[data-live]").forEach((img) => {
+    img.src = `/api/devices/${img.dataset.live}/shot?t=${Date.now()}`;
+  });
+}
+
+render();
+setInterval(render, 5000);
+setInterval(updateShots, 8000);
+</script>
+</body>
+</html>
