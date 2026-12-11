@@ -72,9 +72,10 @@ async function render() {
         ${st === "running"
           ? `<img data-live="${d.id}" src="/api/devices/${d.id}/shot?t=${Date.now()}" alt="live framebuffer"
                   onerror="this.outerHTML='<span style=color:var(--amber);font-size:12px>waiting for first frame…</span>'">`
-          : `<div style="height:110px;display:grid;place-items:center;color:var(--dim);border:1px solid var(--line);font-size:12px">
-               <img src="/api/devices/${d.id}/shot" style="display:none" onload="this.style.display='block';this.style.width='100%'" onerror="this.outerHTML=''">
-               ${esc(d.avd)}
+          : `<div class="stopped">
+               <img src="bo-${d.id}-frame.png" alt="last captured frame of ${esc(d.name)}"
+                    onerror="this.style.display='none'">
+               <span>${esc(d.avd)} · last captured frame</span>
              </div>`}
       </div>
       <div class="actions">
