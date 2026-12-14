@@ -192,7 +192,7 @@ cmd_install() {
 resolve_launcher() {
   local s=$1 pkg=$2
   "$ADB" -s "$s" shell cmd package resolve-activity --brief \
-    -c android.intent.category.LAUNCHER "$pkg" 2>/dev/null | tr -d '\r' | tail -1
+    -c android.intent.category.LAUNCHER "$(printf '%q' "$pkg")" 2>/dev/null | tr -d '\r' | tail -1
 }
 
 cmd_launch() {
@@ -204,7 +204,8 @@ cmd_launch() {
   if ! echo "$out" | grep -qE 'Events injected: [1-9]'; then
     local component; component=$(resolve_launcher "$s" "$pkg")
     [ -n "$component" ] && [ "$component" != "No activity found" ] || die "no launcher activity for $pkg"
-    "$ADB" -s "$s" shell am start -W -n "$component" 2>&1 | tr -d '\r' | grep -E 'Status|Activity|TotalTime' || true
+    # %q escapes $ and backticks so Shell$HomeActivity-style names survive the device shell.
+    "$ADB" -s "$s" shell am start -W -n "$(printf '%q' "$component")" 2>&1 | tr -d '\r' | grep -E 'Status|Activity|TotalTime' || true
   fi
   echo "launched $pkg"
 }
