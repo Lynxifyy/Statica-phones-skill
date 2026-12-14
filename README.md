@@ -147,6 +147,19 @@ The skill fights back with the cheap wins: `-no-boot-anim`, animations set to 0,
 partition warm, and running one device at a time. A "500ms boot" needs KVM or cloud hardware —
 on this host it is **not physically reachable**, and that is stated plainly rather than faked.
 
+## GitHub Pages
+
+The static marketing site (`web/site/`) is published to
+**https://Lynxifyy.github.io/Statica-phones-skill/**.
+
+- Live console/dashboard endpoints only work while the control-plane server
+  (`web/server.py`) is running on a host with an emulated device; the Pages
+  build detects the missing backend and falls back to the bundled captures.
+- Update it:
+  - `scripts/publish-pages.sh` — push the current `web/site` to `gh-pages`.
+  - Or merge to `main`: `.github/workflows/pages.yml` re-publishes it on any
+    change under `web/site/`.
+
 ## Limitations
 
 - No Play Store login, no real telephony/SMS/camera/NFC.
