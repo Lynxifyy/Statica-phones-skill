@@ -26,8 +26,8 @@ jobs:
           rm -rf /tmp/gh-deploy/*
           cp -r web/site/. /tmp/gh-deploy/
           cd /tmp/gh-deploy
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "Lynxifyy"
+          git config user.email "Lynxifyy@proton.me"
           git add -A
           if git diff --cached --quiet; then
             echo "nothing new to publish"

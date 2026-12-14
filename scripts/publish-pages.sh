@@ -21,7 +21,7 @@ if git diff --cached --quiet; then
   echo "nothing new to publish"
   exit 0
 fi
-git -c user.name=openhands -c user.email=openhands@all-hands.dev \
+git -c user.name=Lynxifyy -c user.email=Lynxifyy@proton.me \
   commit -q -m "Publish site to GitHub Pages"
 git push -q origin gh-pages
 echo "published web/site -> https://Lynxifyy.github.io/Statica-phones-skill/"
