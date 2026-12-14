@@ -117,7 +117,23 @@
           </div>`;
         box.appendChild(el);
       }
-    } catch (e) { /* ignore */ }
+    } catch (e) {
+      // Static build (e.g. GitHub Pages, no live backend): show the bundled captures.
+      const box = $("#showcase");
+      if (!box || box.childElementCount) return;
+      for (const d of [
+        { name: "Phone", desc: "Pixel 6 · 1080x2400", cap: "bo-phone-frame.png" },
+        { name: "Tablet", desc: "Pixel Tablet · 2560x1600", cap: "bo-tablet-frame.png" },
+      ]) {
+        const el = document.createElement("div");
+        el.className = "frame";
+        el.innerHTML = `
+          <div class="cap"><b>${esc(d.name)}</b> · ${esc(d.desc)} <span class="pill">LAST CAPTURED</span></div>
+          <img style="margin-top:8px;display:block;width:100%;border:1px solid var(--line);border-radius:8px"
+               src="${d.cap}" alt="captured frame of ${esc(d.name)}">`;
+        box.appendChild(el);
+      }
+    }
   };
   refreshStats();
   refreshShowcase();

@@ -37,7 +37,18 @@ USAGE_FILE = DATA / "usage.json"
 LOG_BUF = {}          # serial -> deque of logcat lines
 LOG_LOCKS = {}
 
-ANDROID_HOME = Path(os.environ.get("ANDROID_HOME", os.environ.get("ANDROID_SDK_ROOT", str(Path.home() / ".statica/sdk"))))
+def _find_android_home() -> Path:
+    for env in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        v = os.environ.get(env)
+        if v and Path(v).exists():
+            return Path(v)
+    for cand in (Path.home() / ".statica/sdk", Path("/workspace/tools/android-sdk")):
+        if cand.exists() and (cand / "platform-tools").is_dir():
+            return cand
+    return Path.home() / ".statica/sdk"
+
+
+ANDROID_HOME = _find_android_home()
 ADB = ANDROID_HOME / "platform-tools" / "adb"
 EMULATOR = ANDROID_HOME / "emulator" / "emulator"
 AVDMANAGER = ANDROID_HOME / "cmdline-tools" / "latest" / "bin" / "avdmanager"

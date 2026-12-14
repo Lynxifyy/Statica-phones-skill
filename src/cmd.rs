@@ -278,6 +278,12 @@ fn resumed_activity(adb: &Adb) -> Option<String> {
         .map(|l| l.trim().to_string())
 }
 
+/// Single-quote a value for the device's /system/bin/sh so `$`, backticks and
+/// quotes inside component names survive (e.g. `...Shell$HomeActivity`).
+fn shq(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 pub fn launch(ctx: &Ctx, pkg: &str, timeout: u64) -> Result<(), String> {
     let adb = ctx.adb()?;
     if !adb.alive() {
@@ -286,12 +292,13 @@ pub fn launch(ctx: &Ctx, pkg: &str, timeout: u64) -> Result<(), String> {
     let started = Instant::now();
     let component = adb
         .sh_try(&format!(
-            "cmd package resolve-activity --brief {pkg} 2>/dev/null | tail -n 1"
+            "cmd package resolve-activity --brief {} 2>/dev/null | tail -n 1",
+            shq(pkg)
         ))
         .filter(|c| c.contains('/') && !c.contains("No activity"));
     match &component {
         Some(c) => {
-            adb.out(&["shell", "am", "start", "-W", "-n", c])
+            adb.out(&["shell", "am", "start", "-W", "-n", &shq(c)])
                 .map_err(|e| format!("am start {c}: {e}"))?;
         }
         None => {
@@ -1251,5 +1258,16 @@ mod tests {
         let blocks = crash_blocks(log, "com.example.app");
         assert_eq!(blocks.len(), 1);
         assert!(blocks[0].contains("ANR in"));
+    }
+
+    #[test]
+    fn shq_keeps_component_meta_chars_literal() {
+        assert_eq!(
+            shq("com.google.android.youtube/.app.honeycomb.Shell$HomeActivity"),
+            "'com.google.android.youtube/.app.honeycomb.Shell$HomeActivity'"
+        );
+        assert_eq!(shq("com.a/.B`touch /tmp/x`"), "'com.a/.B`touch /tmp/x`'");
+        assert_eq!(shq("com.a/.B'C"), "'com.a/.B'\\''C'");
+        assert_eq!(shq("plain"), "'plain'");
     }
 }
