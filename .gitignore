@@ -1,7 +1,0 @@
-statica-report/
-*.apk
-
-# Rust build output and local binaries
-target/
-bin/
-statica-fixtures/
