@@ -63,14 +63,20 @@ The skill triggers on phrases such as "test on device", "run this APK", "boot a 
 S=.agents/skills/statica-phone/scripts   # adjust to your install path
 
 $S/bootstrap.sh                  # once per container (SDK + Rust CLI)
-$S/statica up                    # boot; prints emulator-5554
+$S/statica setup --fast          # one-shot: checks + AVD + cold-boot + wifi + game mode
 $S/statica preflight app.apk
 $S/statica install app.apk
+$S/statica grant com.example.app android.permission.CAMERA
 $S/statica launch com.example.app
 $S/statica shot out.png
-$S/statica logs --crash
+$S/statica logs --pkg com.example.app
+$S/statica ui --timeout 30
+$S/statica game res low          # 720p — the single biggest TCG win
 $S/statica down
 ```
+
+`setup` is idempotent: rerun it and it just reports the booted device. `up --fast` resumes a saved
+quick-boot snapshot instead of cold-booting. All commands emit JSON with `--json` for agents.
 
 ## Verified matrix
 
@@ -120,8 +126,8 @@ python3 server.py --port 12000     # then open http://localhost:12000
 | --- | --- |
 | `/` (site) | Marketing/showcase page with a terminal theme, live stats, and real framebuffer captures of a real app running on the emulated phone and tablet |
 | `dashboard.html` | Device grid: create, activate ("cold-boot now"), stop, wipe; live CPU/RAM tracking; live framebuffer per running device |
-| `console.html?d=phone` | Browser console: real-time framebuffer, click-to-tap, swipe/type, HOME/BACK/RECENTS keys, live logcat overlay, install-APK and launch boxes |
-| `/api/devices` | Registry REST: create/activate/deactivate/wipe, plus `shot` (PNG frame), `stream.mjpg` (MJPEG feed), `logcat.lines`, `logcat.clear`, `ui`, `tap` |
+| `console.html` | Browser console: **auto-opens a running device**; if none is running it shows the setup screen with one-click `ACTIVATE + STREAM`. Real-time framebuffer, click-to-tap, HOME/BACK/RECENTS keys, live logcat overlay, install-APK / launch boxes, device picker, in-page **REC (screenrecord)**, and **game settings** (RES 720p/FHD, FPS caps) |
+| `/api/devices` | Registry REST: create/activate/deactivate/wipe, plus `shot` (PNG frame), `stream.mjpg` (MJPEG feed), `logcat.lines`, `logcat.clear`, `ui`, `tap`, `record`, `perf`; clips download from `/rec/<id>-rec.mp4` |
 
 API responses are JSON; frames are real PNGs pulled from each guest's framebuffer (`screencap -p`);
 usage rows show the host time the device burned. The showcase site ships with real captures
@@ -133,19 +139,32 @@ Extractor APK (com.chimerateam.offsetextractor) actually running on each AVD.
 This host runs QEMU **TCG** (`-accel off`) — there is no `/dev/kvm`, so the guest is a pure
 software translation loop. Numbers observed on a 4-vCPU Debian container (Honest, not marketing):
 
-| Step | TCG reality |
-| --- | --- |
-| Cold boot to `sys.boot_completed` | ~4–7 min first boot (dex compile); ~3–4 min warm |
-| Reboot (guest restart) | ~2–3 min |
-| APK install (8 MB) | ~1 min single-guest, much slower under load |
-| First launch of an activity | ~20–60 s; first frame up to ~2–3 min on a loaded host |
-| `screencap -p` frame | ~5–10 s each (frame is the guest composing via SwiftShader) |
-| Live stream | real frames, but ~0.1–0.2 fps — a slide deck, not 60 Hz |
+| Step | TCG reality | KVM reality (for contrast) |
+| --- | --- | --- |
+| Cold boot to `sys.boot_completed` | ~400 s (≈7 min) first `google_apis` boot, up to ~14 min on a busy `google_atd`; `aosp_atd` ~2 min | 30–60 s |
+| APK install (211 MB) | ~5 min 38 s | 10–30 s |
+| First launch of an activity | ~29 s (NewPipe) | 2–5 s |
+| `screencap -p` frame | ~5–10 s each (frame is the guest composing via SwiftShader) | <1 s |
+| Live stream | real frames, but ~0.1–0.2 fps — a slide deck, not 60 Hz | smooth |
+
+Every number in the TCG column is the guest translating ARM/x86 through software; the **CLI itself
+is free** (thin adb/emulator wrappers returning immediately) — the seconds are the phone, not the
+harness. Slowness is TCG, full stop, and any claim of "500 ms boot" without KVM is false.
 
 The skill fights back with the cheap wins: `-no-boot-anim`, animations set to 0,
 `hide_error_dialogs=1`, SwiftShader compositor (GPU off ⇒ black framebuffer), keeping the AVD data
-partition warm, and running one device at a time. A "500ms boot" needs KVM or cloud hardware —
-on this host it is **not physically reachable**, and that is stated plainly rather than faked.
+partition warm, and running one device at a time. New levers for speed:
+
+- `statica ui --timeout N [--partial]` — the accessibility dump is now bounded, so a huge app tree
+  can no longer hang a step; partial trees are returned on demand.
+- `statica game res low` or the console's **RES 720p** — halves/de-quarters the surface the guest
+  has to composite, the biggest TCG win after boot.
+- `statica up --fast` / `statica setup --fast` resume a saved quick-boot snapshot when the
+  filesystem allows it, turning a ~7 min cold boot into seconds after the first boot.
+- `statica logs --engine` and console **FPS** caps target the exact engine lines and cap rendering.
+
+A "500ms boot" needs KVM or cloud hardware — on this host it is **not physically reachable**, and
+that is stated plainly rather than faked.
 
 ## GitHub Pages
 
@@ -165,6 +184,10 @@ The static marketing site (`web/site/`) is published to
 - No Play Store login, no real telephony/SMS/camera/NFC.
 - No snapshot quick-boot on non-ext4 storage; no `/dev/kvm`, so boot stays in the minutes.
 - GPU results are SwiftShader; not representative for games or benchmarks.
+- Changing display resolution (`game res`, console RES) restarts the guest UI and occasionally
+  trips the emulated Bluetooth stack into a native crash loop (SIGABRT in `bt_stack_manage`) that
+  needs a device reboot to clear — keep 720p only when you need it, and `wipe`/`deactivate` + `up`
+  if the guest ever fails to settle.
 - iOS is out of scope: simulators need macOS and Xcode.
 - Non-Android phone OSes are possible but unverified; see `references/other-phone-os.md`.
 

@@ -357,6 +357,42 @@ def tap_input(d, x: int, y: int) -> None:
     adb(d, "shell", "input", "tap", str(int(x)), str(int(y)))
 
 
+def record_clip(d, seconds: int) -> Optional[bytes]:
+    """screenrecord -> pull bytes -> cache under data/<id>-rec.mp4 for download."""
+    serial = serial_of(d)
+    remote = "/sdcard/statica-rec.mp4"
+    rc, _ = sh([str(ADB), "-s", serial, "shell", "screenrecord",
+                "--time-limit", str(seconds), "--bit-rate", "4000000", remote],
+               timeout=seconds + 40)
+    if rc != 0:
+        return None
+    r = subprocess.run([str(ADB), "-s", serial, "exec-out", "cat", remote],
+                       capture_output=True, timeout=seconds + 40)
+    if r.returncode != 0 or not r.stdout:
+        return None
+    (DATA / f"{d.get('id')}-rec.mp4").write_bytes(r.stdout)
+    sh([str(ADB), "-s", serial, "shell", "rm", "-f", remote])
+    return r.stdout
+
+
+def perf_preset(d, res: Optional[str], fps: Optional[str]) -> None:
+    """wm size/density + refresh-rate caps — mirrors `statica game res/fps`."""
+    serial = serial_of(d)
+    cmds = []
+    if res == "low":
+        cmds += [["shell", "wm", "size", "720x1600"], ["shell", "wm", "density", "240"]]
+    elif res == "high":
+        cmds += [["shell", "wm", "size", "reset"], ["shell", "wm", "density", "reset"]]
+    if fps and fps != "none":
+        for k in ("min_refresh_rate", "max_refresh_rate", "peak_refresh_rate"):
+            cmds.append(["shell", "settings", "put", "system", k, fps])
+    elif fps == "none":
+        for k in ("min_refresh_rate", "max_refresh_rate", "peak_refresh_rate", "game_driver_fps_cap"):
+            cmds.append(["shell", "settings", "delete", "system", k])
+    for c in cmds:
+        sh([str(ADB), "-s", serial] + c, timeout=20)
+
+
 callbacks = {}
 
 
@@ -369,7 +405,8 @@ MIME = {
     ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
     ".js": "application/javascript; charset=utf-8", ".png": "image/png",
     ".jpg": "image/jpeg", ".svg": "image/svg+xml", ".ico": "image/x-icon",
-    ".woff2": "font/woff2", ".json": "application/json", ".mp4": "video/mp4",
+    ".mp4": "video/mp4", ".webm": "video/webm", ".ogg": "audio/ogg",
+    ".woff2": "font/woff2", ".json": "application/json",
 }
 
 
@@ -408,10 +445,12 @@ class Handler(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(u.query)
         path = u.path.rstrip("/") or "/"
 
-        # ---- static site
+        # ---- static site + recorded clips
         if not path.startswith("/api/"):
             if path == "/":
                 self._serve_file(SITE / "index.html")
+            elif path.startswith("/rec/"):
+                self._serve_file(DATA / path[len("/rec/"):])
             else:
                 self._serve_file(SITE / path.lstrip("/"))
             return
@@ -534,6 +573,17 @@ class Handler(BaseHTTPRequestHandler):
         elif what == "install":
             pkg = self._install_apk(d, body, self.headers.get("X-Filename", "app.apk"))
             self._json({"ok": bool(pkg), "package": pkg} if pkg else {"error": "install failed"}, 200 if pkg else 400)
+        elif what == "record":
+            data = json.loads(body or b"{}")
+            secs = max(2, min(int(data.get("seconds", 8)), 60))
+            if record_clip(d, secs) is None:
+                self._json({"error": "record failed"}, 400)
+            else:
+                self._json({"ok": True, "seconds": secs, "url": f"/rec/{did}-rec.mp4"})
+        elif what == "perf":
+            data = json.loads(body or b"{}")
+            perf_preset(d, data.get("res"), str(data.get("fps") or "") or None)
+            self._json({"ok": True})
         else:
             self._json({"error": "unknown api"}, 404)
 

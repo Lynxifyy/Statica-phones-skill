@@ -121,7 +121,44 @@ cmd_up() {
     >"$logfile" 2>&1 &
   echo $! >"$STATE/emulator-$PORT.pid"
   cmd_wait "$s"
+  # join AndroidWifi on every image (non-default images skip it on first boot)
+  "$ADB" -s "$s" shell "timeout 20 cmd wifi set-wifi-enabled enabled 2>/dev/null; sleep 1; timeout 20 cmd wifi connect-network AndroidWifi open >/dev/null 2>&1; timeout 10 svc wifi enable >/dev/null 2>&1; true" >/dev/null 2>&1 || true
   echo "$s"
+}
+
+cmd_setup() {
+  cmd_up "$@"
+  local s; s=$(serial)
+  log "$s ready (boot + wifi)"
+  echo "$s"
+}
+
+cmd_grant() {
+  require_sdk
+  local s; s=$(serial)
+  local pkg=${1:-} perm=${2:-}
+  [ -n "$pkg" ] && [ -n "$perm" ] || die "usage: statica grant PACKAGE PERMISSION"
+  "$ADB" -s "$s" shell pm grant "$pkg" "$perm"
+  echo "granted $perm to $pkg"
+}
+
+cmd_net() {
+  require_sdk
+  local s; s=$(serial)
+  if [ "${1:-}" = proxy ]; then
+    local arg="${2:-}"
+    if [ -z "$arg" ]; then
+      "$ADB" -s "$s" shell settings get global http_proxy
+    elif [ "$arg" = off ]; then
+      "$ADB" -s "$s" shell "settings delete global http_proxy; settings delete global global_http_proxy_host; settings delete global global_http_proxy_port" >/dev/null
+      echo "proxy cleared"
+    else
+      "$ADB" -s "$s" shell "settings put global http_proxy $arg; settings put global global_http_proxy_host ${arg%%:*}; settings put global global_http_proxy_port ${arg##*:}" >/dev/null
+      echo "proxy set to $arg"
+    fi
+    return
+  fi
+  "$ADB" -s "$s" emu network "$@" 
 }
 
 cmd_wait() {
@@ -433,7 +470,7 @@ main() {
     esac
   done
   case "$cmd" in
-    up|wait|status|install|launch|shot|ui|tap|swipe|text|key|logs|shell|smoke|down) "cmd_$cmd" "${rest[@]}" ;;
+    up|setup|wait|status|install|launch|shot|ui|tap|swipe|text|key|logs|shell|smoke|down|grant|net) "cmd_$cmd" "${rest[@]}" ;;
     *) usage; exit 1 ;;
   esac
 }

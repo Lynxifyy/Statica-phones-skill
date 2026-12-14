@@ -234,6 +234,8 @@ pub fn wait_boot(adb: &Adb, timeout: Duration, port: u16) -> Result<u64, String>
 }
 
 /// One adb round-trip: unlocking, animations off, dialogs suppressed.
+/// Also joins the emulated `AndroidWifi` network (every image, not just default),
+/// so `net`/download paths work on google_atd/aosp_atd too.
 pub fn configure(adb: &Adb) {
     let _ = adb.sh(
         "input keyevent 224; \
@@ -246,6 +248,21 @@ pub fn configure(adb: &Adb) {
          settings put global hide_error_dialogs 1; \
          settings put system screen_off_timeout 2147483647; \
          am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1",
+    );
+    connect_wifi(adb);
+}
+
+/// Best-effort join of the emulator's `AndroidWifi` access point. Non-default
+/// images do not auto-join it during first boot, which breaks anything that
+/// needs a network (downloads, `curl`, assets, ads SDKs).
+pub fn connect_wifi(adb: &Adb) {
+    // `cmd wifi` can stall under TCG; bound the whole best-effort join.
+    let _ = adb.sh(
+        "timeout 20 cmd wifi set-wifi-enabled enabled 2>/dev/null; \
+         sleep 1; \
+         timeout 20 cmd wifi connect-network AndroidWifi open >/dev/null 2>&1; \
+         timeout 10 svc wifi enable >/dev/null 2>&1; \
+         true",
     );
 }
 

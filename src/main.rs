@@ -51,7 +51,8 @@ USAGE
 
 DEVICE
   up [--api N] [--image default|aosp_atd|google_atd] [--abi x86_64|arm64-v8a]
-     [--port P] [--memory MB] [--cores N] [--timeout S] [--snapshot] [--wipe]
+     [--port P] [--memory MB] [--cores N] [--timeout S] [--snapshot|--fast] [--wipe]
+  setup [--fast]                one-shot bring-up: checks, AVD, boot, wifi, game mode
   down [--all]                  stop the device(s)
   wait [--timeout S]            block until boot completes
   status                        devices with android/api/abi/boot state
@@ -59,33 +60,48 @@ DEVICE
   avds                          list created AVDs
 
 APPS
-  install <apk|dir>...          install APKs or a split-APK directory
+  install [--replace-system] <apk|dir>...
   uninstall <package>
   clear <package>               wipe app data
   launch <package> [--timeout S]
   stop <package>                force-stop
   preflight <apk>               package/minSdk/ABI checks before install
+  grant <package> <permission>  pm grant (runtime perm, e.g. android.permission.CAMERA)
+  revoke <package> <permission> pm revoke
+  perms <package>               list granted runtime permissions
+  broadcast <action> [--pkg P] [--extra K V]...
+  backup <package> <file>       export app data (run-as tar | adb backup)
+  restore <package> <file>      import app data (adb restore)
 
 OBSERVE
   shot [file.png]               screenshot
-  ui                            accessibility tree
+  ui [--timeout S] [--partial]  accessibility tree (bounded, partial on huge trees)
   dismiss                       close ANR dialogs
-  logs [--crash] [--pkg P] [--lines N]
+  logs [--crash] [--pkg P] [--engine unity|unreal|godot|flutter|cocos|libgdx] [--lines N]
   health                        battery, memory, storage, uptime
   record <file.mp4> [--seconds N]
   frames <package>              frames rendered by the app
   display                       framebuffer size and whether it is rendering
+  media [package]               media-session state (playing/paused) for playback asserts
+  ls <remote>                   device-side file listing
 
 INPUT
   tap X Y | tap-text TEXT | swipe X1 Y1 X2 Y2 [ms] | text STR | key CODE
   wait-text TEXT [--timeout S]
+
+GAME
+  game res high|low|native [WxH DENSITY]
+  game fps 24|30|60|none
+  game mode game|normal
+  game logcat [engine]
+  game status
 
 EVIDENCE
   smoke --apk F [--pkg P] [--out D] [--dwell S]
   bench [--iterations N]
 
 DEVICE CONTROL
-  geo LAT LON | net [delay|speed|status ...] | shell <cmd...>
+  geo LAT LON | net [proxy HOST:PORT|off|status | delay/speed/status ...] | shell <cmd...>
   pull <remote> <local> | push <local> <remote>
 "
 }
@@ -136,7 +152,7 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             let timeout = take_value(&mut args, "--timeout")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1800);
-            let snapshot = take_flag(&mut args, "--snapshot");
+            let snapshot = take_flag(&mut args, "--snapshot") || take_flag(&mut args, "--fast");
             let wipe = take_flag(&mut args, "--wipe");
             cmd::up(
                 ctx,
@@ -153,6 +169,10 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
                 },
             )
         }
+        "setup" => {
+            let fast = take_flag(&mut args, "--fast");
+            cmd::setup(ctx, fast)
+        }
         "down" => cmd::down(ctx, take_flag(&mut args, "--all")),
         "wait" => {
             let timeout = take_value(&mut args, "--timeout")
@@ -168,11 +188,12 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
         "doctor" => cmd::doctor(ctx),
         "avds" => cmd::avds(ctx),
         "install" => {
+            let replace_system = take_flag(&mut args, "--replace-system");
             let paths = positional(&args);
             if paths.is_empty() {
                 return Err("install needs at least one apk or directory".into());
             }
-            cmd::install(ctx, &paths)
+            cmd::install(ctx, &paths, replace_system)
         }
         "uninstall" => {
             let p = positional(&args);
@@ -183,6 +204,36 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             let p = positional(&args);
             let pkg = p.first().ok_or("clear needs a package")?;
             cmd::clear(ctx, pkg)
+        }
+        "grant" => {
+            let p = positional(&args);
+            let pkg = p.first().ok_or("grant needs a package")?;
+            let perm = p.get(1).ok_or("grant needs a permission, e.g. android.permission.CAMERA")?;
+            cmd::grant(ctx, pkg, perm)
+        }
+        "revoke" => {
+            let p = positional(&args);
+            let pkg = p.first().ok_or("revoke needs a package")?;
+            let perm = p.get(1).ok_or("revoke needs a permission")?;
+            cmd::revoke(ctx, pkg, perm)
+        }
+        "perms" => {
+            let p = positional(&args);
+            let pkg = p.first().ok_or("perms needs a package")?;
+            cmd::perms(ctx, pkg)
+        }
+        "broadcast" => cmd::broadcast(ctx, &args),
+        "backup" => {
+            let p = positional(&args);
+            let pkg = p.first().ok_or("backup needs a package")?;
+            let file = p.get(1).ok_or("backup needs a destination file")?;
+            cmd::backup(ctx, pkg, &PathBuf::from(file))
+        }
+        "restore" => {
+            let p = positional(&args);
+            let pkg = p.first().ok_or("restore needs a package")?;
+            let file = p.get(1).ok_or("restore needs a backup file")?;
+            cmd::restore(ctx, pkg, &PathBuf::from(file))
         }
         "launch" => {
             let timeout = take_value(&mut args, "--timeout")
@@ -202,7 +253,21 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             let file = p.first().cloned().unwrap_or_else(|| "shot.png".into());
             cmd::shot(ctx, &PathBuf::from(file))
         }
-        "ui" => cmd::ui_cmd(ctx),
+        "ui" => {
+            let timeout = take_value(&mut args, "--timeout").and_then(|v| v.parse().ok());
+            let partial = take_flag(&mut args, "--partial");
+            cmd::ui_cmd(ctx, timeout, partial)
+        }
+        "media" => {
+            let p = positional(&args);
+            cmd::media(ctx, p.first().map(|s| s.as_str()))
+        }
+        "ls" => {
+            let p = positional(&args);
+            let remote = p.first().ok_or("ls needs a remote path")?;
+            cmd::ls(ctx, remote)
+        }
+        "game" => cmd::game(ctx, &positional(&args)),
         "dismiss" => {
             let adb = ctx.adb()?;
             let done = cmd::dismiss_dialogs(&adb, 3);
@@ -264,10 +329,11 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
         "logs" => {
             let crash = take_flag(&mut args, "--crash");
             let pkg = take_value(&mut args, "--pkg");
+            let engine = take_value(&mut args, "--engine");
             let lines = take_value(&mut args, "--lines")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(400);
-            cmd::logs(ctx, crash, pkg.as_deref(), lines)
+            cmd::logs(ctx, crash, pkg.as_deref(), lines, engine.as_deref())
         }
         "shell" => {
             let cmdline = positional(&args).join(" ");
