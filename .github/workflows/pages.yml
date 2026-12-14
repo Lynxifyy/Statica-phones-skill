@@ -15,16 +15,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Publish web/site to gh-pages
+        env:
+          URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
         run: |
+          set -e
+          rm -rf /tmp/gh-deploy
+          git clone -q --depth 1 --branch gh-pages "$URL" /tmp/gh-deploy || { \
+            GIT_TERMINAL_PROMPT=0 git clone -q --depth 1 "$URL" /tmp/gh-deploy; \
+            git -C /tmp/gh-deploy checkout -q --orphan gh-pages; }
+          rm -rf /tmp/gh-deploy/*
+          cp -r web/site/. /tmp/gh-deploy/
+          cd /tmp/gh-deploy
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin gh-pages --depth 1 || git checkout --orphan gh-pages
-          git worktree add -q ./gh-pages-wt gh-pages
-          rm -rf ./gh-pages-wt/*
-          cp -r web/site/. gh-pages-wt/
-          cd gh-pages-wt
           git add -A
-          if ! git diff --cached --quiet; then
-            git commit -m "Publish site to GitHub Pages"
-            git push -q origin HEAD:gh-pages
+          if git diff --cached --quiet; then
+            echo "nothing new to publish"
+            exit 0
           fi
+          git commit -q -m "Publish site to GitHub Pages"
+          git push -q origin HEAD:gh-pages
