@@ -112,7 +112,7 @@ uniform. It keeps going after a launch failure so the crash evidence still lands
 | --- | --- |
 | `up [--api N] [--image default\|aosp_atd\|google_atd\|google_apis\|google_apis_playstore] [--abi A] [--device PROFILE] [--gpu MODE] [--audio] [--camera-back M] [--camera-front M] [--storage MB] [--writable-system] [--bluetooth] [--port P] [--memory MB] [--cores N] [--timeout S] [--snapshot\|--fast] [--wipe]` | Boot or reuse a device; prints serial |
 | `snapshot list\|save\|load\|delete [NAME]` / `down --save` | Quick-boot snapshots (ext4 AVD home) |
-| `connect HOST[:PORT]` / `disconnect [SERIAL]` | Attach a physical phone or Redroid/Waydroid container |
+| `connect HOST[:PORT]` / `disconnect [SERIAL]` | Attach a physical phone or Redroid/Waydroid container; the web Devices page has the same form and stores the serial so the console can target it |
 | `down [--all]` | Stop device(s) |
 | `wait [--timeout S]` | Block until boot completes |
 | `status` | Devices with Android version, API, ABI, boot flag |
@@ -129,7 +129,7 @@ uniform. It keeps going after a launch failure so the crash evidence still lands
 | `ui [--partial]` | Nested accessibility tree with scrollable/checked/enabled/selected |
 | `display` | Framebuffer size and liveness |
 | `frames <pkg>` | Frames rendered |
-| `tap X Y` / `tap-text TEXT` / `swipe ...` / `text STR` / `key CODE` | Input |
+| `tap X Y` / `tap-text TEXT` / `swipe ...` / `text STR` / `key CODE` | Input; `text` switches to ADBKeyboard for CJK/emoji when `com.android.adbkeyboard` is installed, otherwise fails with install instructions (stock `input text` crashes on them) |
 | `gesture long-press\|double-tap\|drag\|scroll\|pinch` / `sendevent FILE` | Richer gestures incl. real two-finger pinch; raw replay |
 | `wait-text TEXT [--timeout S]` | Wait for text to appear |
 | `dismiss` | Close "isn't responding" dialogs |

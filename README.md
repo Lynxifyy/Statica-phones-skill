@@ -150,7 +150,8 @@ python3 server.py --port 12000     # then open http://localhost:12000
 | `/` (site) | Marketing/showcase page with a terminal theme, live stats, and real framebuffer captures of a real app running on the emulated phone and tablet |
 | `dashboard.html` | Device grid: create, activate ("cold-boot now"), stop, wipe; live CPU/RAM tracking; live framebuffer per running device |
 | `console.html` | Browser console: **auto-opens a running device**; if none is running it shows the setup screen with one-click `ACTIVATE + STREAM`. Real-time framebuffer, click-to-tap, HOME/BACK/RECENTS keys, live logcat overlay, install-APK / launch boxes, device picker, in-page **REC (screenrecord)**, **game settings** (RES 720p/FHD, FPS caps), and an **interactive WebSocket PTY** (cwd/jobs survive the page) |
-| `/api/devices` | Registry REST: create/activate/deactivate/wipe, plus `shot` (PNG frame), `stream.mjpg` (true JPEG MJPEG when Pillow is installed, PNG parts otherwise), `pty` (WebSocket bridge to a real `adb shell -t`), `logcat.lines`, `logcat.clear`, `ui`, `tap`, `record`, `perf`; clips download from `/rec/<id>-rec.mp4` |
+| `/api/devices` | Registry REST: create/activate/deactivate/wipe, plus `shot` (JPEG/PNG frame), `stream.mjpg` (true JPEG MJPEG when Pillow is installed, PNG parts otherwise), `pty` (WebSocket bridge to a real `adb shell -t`), `logcat.lines`, `logcat.clear`, `ui`, `tap`, `record`, `perf`; clips download from `/rec/<id>-rec.mp4` |
+| `/api/devices/<id>/connect` | `POST {"serial":"host:port"}` or a USB serial: register an already-running physical/Redroid/Waydroid phone as a first-class device; `activate` no longer tries to boot it, `deactivate` only disconnects network targets. The Devices page has the same form. |
 
 API responses are JSON; frames are real captures pulled from each guest's framebuffer (`screencap -p`; JPEG conversion uses optional Pillow);
 usage rows show the host time the device burned. The showcase site ships with real captures
@@ -226,6 +227,13 @@ The static marketing site (`web/site/`) is published to
   pass `--bluetooth` when the app under test needs it.
 - `clipboard get/set` needs a shell clipboard command, which API 35 AOSP does not ship; the
   commands return an explicit error instead of a false success. Use an app-side helper if needed.
+- `text` is ASCII-only on the stock AOSP image; Android's `input text` throws a
+  `NullPointerException` for CJK/emoji. Install ADBKeyboard (`com.android.adbkeyboard`) and
+  `statica text`/the console automatically switch IMEs, inject Unicode, and restore the previous
+  IME. Without it the command fails with that instruction instead of crashing the shell.
+- `backup` streams `run-as tar` for debuggable apps and `su 0`/`su -c tar` on rooted targets
+  (emulator, Redroid, rooted phone). Android 12+ removed the old `adb backup` path for
+  non-debuggable apps; `statica backup` says so instead of producing a useless file.
 - scrcpy connects and records (`--no-window --record out.mp4`), but a CPU-only guest encodes far
   slower than real time, so recordings may be short or empty; use it for control, not benchmarking.
 - GPU results are SwiftShader; not representative for games or benchmarks.

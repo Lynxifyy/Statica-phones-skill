@@ -18,6 +18,7 @@ import base64
 import hashlib
 import io
 import json
+import shlex
 import os
 import re
 import shutil
@@ -122,7 +123,7 @@ def device(did: str) -> Optional[dict]:
 
 
 def serial_of(d: dict) -> str:
-    return f"emulator-{d['port']}"
+    return d.get("serial") or f"emulator-{d['port']}"
 
 
 def adb(d, *args):
@@ -130,7 +131,11 @@ def adb(d, *args):
 
 
 def is_running(d) -> bool:
-    rc, out = sh(["pgrep", "-f", rf"qemu.*-avd {d['avd']}\b"], timeout=10)
+    serial = d.get("serial")
+    if serial:
+        rc, out = sh([str(ADB), "-s", serial, "get-state"], timeout=10)
+        return rc == 0 and out.strip() == "device"
+    rc, out = sh(["pgrep", "-f", rf"qemu.*-avd {d.get('avd')}\b"], timeout=10)
     return rc == 0
 
 
@@ -147,7 +152,7 @@ def device_status(d) -> str:
     if d is None:
         return "stopped"
     now = time.time()
-    key = d.get("avd") or id(d)
+    key = d.get("serial") or d.get("avd") or id(d)
     hit = _status_cache.get(key)
     if hit and now - hit[1] < _status_ttl:
         return hit[0]
@@ -191,6 +196,29 @@ def create_device(did: str, typ: str, memory: Optional[int] = None, cores: Optio
     return dev
 
 
+def connect_device(did: str, serial: str) -> dict:
+    serial = serial.strip()
+    if not serial:
+        raise ValueError("serial/host:port required")
+    if ":" in serial:
+        rc, out = sh([str(ADB), "connect", serial], timeout=30)
+        if rc != 0 or "connected" not in out.lower():
+            raise ValueError(f"adb connect failed: {out.strip()[:300]}")
+    rc, out = sh([str(ADB), "-s", serial, "get-state"], timeout=15)
+    if rc != 0 or out.strip() != "device":
+        raise ValueError(f"no adb device {serial}: {out.strip()[:300]}")
+    dev = device(did) or {
+        "id": did, "created_at": time.time(), "memory": 0, "cores": 0,
+    }
+    dev.update({
+        "type": "external", "name": serial, "avd": None, "port": None,
+        "profile": "external", "desc": f"external adb · {serial}",
+        "serial": serial, "status": "running", "last_active": time.time(),
+    })
+    devices = load_devices(); devices[did] = dev; save_devices(devices)
+    return dev
+
+
 def fix_gpu_config(cfg: Path, memory: int) -> None:
     raw = cfg.read_text()
     for k, v in [("hw.gpu.enabled", "yes"), ("hw.gpu.mode", "swiftshader_indirect"),
@@ -206,6 +234,10 @@ def activate(did: str) -> dict:
     dev = device(did)
     if dev is None:
         raise ValueError(f"no device {did}")
+    if dev.get("serial"):
+        dev["status"] = device_status(dev)
+        devices = load_devices(); devices[did] = dev; save_devices(devices)
+        return dev
     if is_running(dev):
         dev["status"] = device_status(dev)
         save_devices(load_devices())
@@ -236,6 +268,12 @@ def deactivate(did: str) -> dict:
     dev = device(did)
     if dev is None:
         raise ValueError(f"no device {did}")
+    if dev.get("serial"):
+        if ":" in dev["serial"]:
+            sh([str(ADB), "disconnect", dev["serial"]], timeout=15)
+        dev["status"] = device_status(dev)
+        devices = load_devices(); devices[did] = dev; save_devices(devices)
+        return dev
     adb(dev, "emu", "kill")
     mark_session_stop(dev)
     dev["status"] = "stopped"
@@ -496,6 +534,22 @@ def physical_density(d):
     return 420
 
 
+def type_text(d, text: str) -> None:
+    if not text.isascii():
+        rc, out = adb(d, "shell", "pm", "path", "com.android.adbkeyboard")
+        if rc == 0 and "package:" in out:
+            rc, prev = adb(d, "shell", "settings", "get", "secure", "default_input_method")
+            prev = prev.strip()
+            adb(d, "shell", "ime", "enable", "com.android.adbkeyboard/.AdbIME")
+            adb(d, "shell", "ime", "set", "com.android.adbkeyboard/.AdbIME")
+            adb(d, "shell", f"am broadcast -a ADB_INPUT_TEXT --es msg {shlex.quote(text)}")
+            if prev and prev != "null":
+                adb(d, "shell", f"settings put secure default_input_method {shlex.quote(prev)}")
+            return
+        raise ValueError("non-ASCII text needs ADBKeyboard (com.android.adbkeyboard); stock input text crashes on it")
+    adb(d, "shell", f"input text {shlex.quote(text.replace(' ', '%s'))}")
+
+
 def perf_preset(d, res: Optional[str], fps: Optional[str]) -> None:
     """wm size/density + refresh-rate caps — mirrors `statica game res/fps`."""
     serial = serial_of(d)
@@ -552,7 +606,10 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def _json(self, obj, code=200):
         self._send(code, json.dumps(obj, default=str), "application/json; charset=utf-8")
@@ -652,7 +709,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, "not found"); return
         did, what = parts[3], parts[4]
         d = device(did)
-        if not d:
+        if not d and what not in ("connect", "create"):
             self._json({"error": "no such device"}, 404); return
         ln = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(ln) if ln else b""
@@ -672,6 +729,12 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 dev = create_device(did, typ)
                 self._json(dev)
+            except ValueError as e:
+                self._json({"error": str(e)}, 400)
+        elif what == "connect":
+            data = json.loads(body or b"{}")
+            try:
+                self._json(connect_device(did, str(data.get("serial") or q.get("serial", [""])[0])))
             except ValueError as e:
                 self._json({"error": str(e)}, 400)
         elif what == "tap":
@@ -697,9 +760,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True})
         elif what == "text":
             data = json.loads(body or b"{}")
-            # `input text` uses %s for a literal space; %20 would be typed verbatim.
-            text = str(data.get("text", "")).replace(" ", "%s")
-            adb(d, "shell", "input", "text", text)
+            try:
+                type_text(d, str(data.get("text", "")))
+            except ValueError as e:
+                self._json({"error": str(e)}, 400)
+                return
             self._json({"ok": True})
         elif what == "launch":
             data = json.loads(body or b"{}")
@@ -754,11 +819,13 @@ class Handler(BaseHTTPRequestHandler):
     def _mjpg(self, d):
         log(f"mjpg start for {d.get('id')}")
         _SCREEN_CACHE.pop(serial_of(d), None)
-        self.close_connection = True
+        # HTTP/1.1 + explicit part lengths let Chrome keep reading frames;
+        # without them it can latch onto the first (often black) frame.
+        self.protocol_version = "HTTP/1.1"
+        self.close_connection = False
         self.send_response(200)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=stframe")
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "close")
         self.end_headers()
         try:
             self.wfile.flush()
@@ -771,10 +838,10 @@ class Handler(BaseHTTPRequestHandler):
             if body:
                 ctype = b"image/jpeg" if jpeg else b"image/png"
                 try:
-                    self.wfile.write(b"--stframe\r\nContent-Type: " + ctype +
-                                     b"\r\n\r\n")
-                    self.wfile.write(body)
-                    self.wfile.write(b"\r\n")
+                    part = (b"--stframe\r\nContent-Type: " + ctype +
+                            b"\r\nContent-Length: " + str(len(body)).encode() +
+                            b"\r\n\r\n" + body + b"\r\n")
+                    self.wfile.write(part)
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     break

@@ -1157,11 +1157,37 @@ fn input_text_arg(s: &str) -> String {
 
 pub fn text(ctx: &Ctx, s: &str) -> Result<(), String> {
     let adb = ctx.adb()?;
+    if !s.is_ascii() && adb.sh_try("pm path com.android.adbkeyboard 2>/dev/null").is_some() {
+        // ADBKeyboard is the only reliable way to inject Unicode/emoji; the
+        // stock `input text` uses the virtual keymap and drops them.
+        let prev = adb
+            .sh("settings get secure default_input_method")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        adb.sh("ime enable com.android.adbkeyboard/.AdbIME")?;
+        adb.sh("ime set com.android.adbkeyboard/.AdbIME")?;
+        let sent = adb.sh(&format!("am broadcast -a ADB_INPUT_TEXT --es msg {}", shq(s)));
+        if !prev.is_empty() && prev != "null" {
+            let _ = adb.sh(&format!(
+                "settings put secure default_input_method {}",
+                shq(&prev)
+            ));
+        }
+        sent?;
+        ctx.emit(
+            &format!("typed {s:?} via ADBKeyboard"),
+            &format!("{{\"typed\":{},\"ime\":\"adbkeyboard\"}}", jstr(s)),
+        );
+        return Ok(());
+    }
+    if !s.is_ascii() {
+        return Err(
+            "non-ASCII text needs ADBKeyboard (com.android.adbkeyboard) installed and enabled; the stock `input text` throws a NullPointerException for characters outside its keymap".to_string(),
+        );
+    }
     let arg = input_text_arg(s);
     adb.sh(&format!("input text {}", shq(&arg)))?;
-    if !s.is_ascii() {
-        log("non-ASCII text: `input text` only injects characters the current keymap can produce; emoji/CJK may be dropped");
-    }
     ctx.emit(&format!("typed {s:?}"), &format!("{{\"typed\":{}}}", jstr(s)));
     Ok(())
 }
@@ -2521,12 +2547,35 @@ pub fn backup(ctx: &Ctx, pkg: &str, local: &Path) -> Result<(), String> {
             return Ok(());
         }
     }
-    adb.out(&["backup", "-f", &local.display().to_string(), "-noapk", pkg])?;
-    ctx.emit(
-        &format!("ran `adb backup` for {pkg} (needs the app to accept the keyguard prompt)"),
-        &format!("{{\"package\":{},\"file\":{},\"adb_backup\":true}}", jstr(pkg), jstr(&local.display().to_string())),
-    );
-    Ok(())
+    // Rooted devices (emulator -writable-system, Redroid, rooted phone) can
+    // read /data/data directly; adb backup is deprecated and broken for most
+    // modern non-debuggable apps, so do not pretend it works.
+    let su0 = adb.sh_try("su 0 id 2>/dev/null").map(|s| s.contains("uid=0")).unwrap_or(false);
+    let suc = adb.sh_try("su -c id 2>/dev/null").map(|s| s.contains("uid=0")).unwrap_or(false);
+    if su0 || suc {
+        let tar = format!("tar -cf - -C /data/data {}", shq(pkg));
+        let cmd = if su0 {
+            format!("su 0 sh -c {}", shq(&tar))
+        } else {
+            format!("su -c {}", shq(&tar))
+        };
+        let bytes = adb.exec_out(&["exec-out", "sh", "-c", &cmd])?;
+        if bytes.is_empty() {
+            return Err(format!("root tar produced no data for {pkg}"));
+        }
+        fs::write(local, &bytes).map_err(|e| format!("write {}: {e}", local.display()))?;
+        ctx.emit(
+            &format!("backed up {pkg} data via root ({})", util::human_bytes(bytes.len() as u64)),
+            &format!(
+                "{{\"package\":{},\"file\":{},\"bytes\":{},\"format\":\"tar-root\"}}",
+                jstr(pkg), jstr(&local.display().to_string()), bytes.len()
+            ),
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "{pkg} is not debuggable and the guest is not rooted; Android hides /data/data/{pkg}. Use a debuggable build, `statica root`, or a rooted/Redroid target."
+    ))
 }
 
 pub fn restore(ctx: &Ctx, pkg: &str, local: &Path) -> Result<(), String> {
@@ -2542,6 +2591,41 @@ pub fn restore(ctx: &Ctx, pkg: &str, local: &Path) -> Result<(), String> {
     }
     if !pkg.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') {
         return Err(format!("invalid package name {pkg:?}"));
+    }
+    let su0 = adb.sh_try("su 0 id 2>/dev/null").map(|s| s.contains("uid=0")).unwrap_or(false);
+    let suc = adb.sh_try("su -c id 2>/dev/null").map(|s| s.contains("uid=0")).unwrap_or(false);
+    if su0 || suc {
+        // Debug tars start at `./`; root tars keep the package directory.
+        let target = if bytes.starts_with(b"./") {
+            format!("/data/data/{pkg}")
+        } else {
+            "/data/data".to_string()
+        };
+        let script = format!("mkdir -p {} && tar -xf - -C {}", shq(&target), shq(&target));
+        let cmd = if su0 {
+            format!("su 0 sh -c {}", shq(&script))
+        } else {
+            format!("su -c {}", shq(&script))
+        };
+        let mut c = adb.base();
+        c.arg("shell")
+            .arg(cmd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = c.spawn().map_err(|e| format!("restore: {e}"))?;
+        if let Some(stdin) = child.stdin.as_mut() {
+            stdin.write_all(&bytes).map_err(|e| format!("restore write: {e}"))?;
+        }
+        let out = child.wait_with_output().map_err(|e| format!("restore wait: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("restore failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        ctx.emit(
+            &format!("restored {pkg} via root from {}", local.display()),
+            &format!("{{\"package\":{},\"file\":{},\"format\":\"tar-root\"}}", jstr(pkg), jstr(&local.display().to_string())),
+        );
+        return Ok(());
     }
     let mut c = adb.base();
     c.arg("shell")

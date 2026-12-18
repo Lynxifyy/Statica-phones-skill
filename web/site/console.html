@@ -285,10 +285,28 @@ async function init() {
         img.src = `/api/devices/${DEV}/shot?t=${Date.now()}`;
         $msg(`stream slow on <span class="ok">${DEV}</span> — using still frames`);
       }
-    }, 15000);
-    setInterval(() => {
-      if (!img.dataset.live) img.src = `/api/devices/${DEV}/shot?t=${Date.now()}`;
-    }, 15000);
+    }, 45000);
+    // Serialize still captures: under TCG one /shot can take ~40s, so a
+    // fixed 15s interval would queue overlapping requests behind the lock.
+    let stillBusy = false;
+    function stillLoop() {
+      if (!img.dataset.live && !stillBusy) {
+        stillBusy = true;
+        let finished = false;
+        const done = () => {
+          if (finished) return;
+          finished = true;
+          img.onload = img.onerror = null;
+          stillBusy = false;
+        };
+        img.onload = done;
+        img.onerror = done;
+        img.src = `/api/devices/${DEV}/shot?t=${Date.now()}`;
+        setTimeout(done, 60000);
+      }
+      setTimeout(stillLoop, 5000);
+    }
+    stillLoop();
   } else {
     enterSetup(devices);
   }
