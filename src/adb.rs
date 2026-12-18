@@ -18,6 +18,72 @@ pub fn adb_path() -> PathBuf {
     util::sdk_root().join("platform-tools/adb")
 }
 
+/// Host CPU architecture (`x86_64`, `aarch64`, ...). Used to reject emulator
+/// guests the bundled QEMU cannot execute.
+pub fn host_arch() -> &'static str {
+    std::env::consts::ARCH
+}
+
+/// True when this host can run x86/x86_64 system images under the SDK emulator.
+pub fn host_is_x86() -> bool {
+    matches!(host_arch(), "x86" | "x86_64")
+}
+
+pub fn parse_emulator_port(serial: &str) -> Option<u16> {
+    serial.strip_prefix("emulator-")?.parse().ok()
+}
+
+/// `host[:port]` -> `host:port`, defaulting to adb's 5555.
+pub fn normalize_target(target: &str) -> String {
+    if target.contains(':') || target.starts_with("emulator-") || target.contains('/') {
+        target.to_string()
+    } else {
+        format!("{target}:5555")
+    }
+}
+
+/// Attach to a device adb can already reach (physical phone, Redroid/Waydroid
+/// container, another emulator). Returns the serial to pass to `--serial`.
+pub fn connect(target: &str) -> Result<String, String> {
+    let path = adb_path();
+    if !path.is_file() {
+        return Err(format!(
+            "adb not found at {}; run scripts/bootstrap.sh first",
+            path.display()
+        ));
+    }
+    let target = normalize_target(target);
+    let out = Command::new(&path)
+        .args(["connect", &target])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("adb connect {target}: {e}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lower = text.to_lowercase();
+    if lower.contains("failed") || lower.contains("cannot") || lower.contains("unable") {
+        return Err(format!("adb connect {target} failed: {}", text.trim()));
+    }
+    Ok(target)
+}
+
+pub fn disconnect(serial: &str) -> Result<String, String> {
+    let path = adb_path();
+    let out = Command::new(&path)
+        .args(["disconnect", serial])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("adb disconnect {serial}: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+
 impl Adb {
     pub fn new(serial: &str) -> Result<Self, String> {
         let path = adb_path();
@@ -92,6 +158,50 @@ impl Adb {
         self.try_out(&["get-state"]).as_deref() == Some("device")
     }
 
+    /// Host -> guest socket forwarding (`adb forward tcp:8080 tcp:8080`).
+    pub fn forward(&self, local: &str, remote: &str) -> Result<String, String> {
+        self.out(&["forward", local, remote])
+    }
+
+    /// Guest -> host socket forwarding (`adb reverse tcp:8080 tcp:8080`), so a
+    /// bundler or MCP bridge on the host is reachable from the app under test.
+    pub fn reverse(&self, remote: &str, local: &str) -> Result<String, String> {
+        self.out(&["reverse", remote, local])
+    }
+
+    /// `adb shell -t` with inherited stdio: a real PTY the operator can type in.
+    pub fn interactive_shell(&self, command: Option<&str>) -> Result<i32, String> {
+        let mut c = self.base();
+        c.arg("shell").arg("-t");
+        if let Some(cmd) = command {
+            c.arg(cmd);
+        }
+        let status = c
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|e| format!("adb shell -t: {e}"))?;
+        Ok(status.code().unwrap_or(1))
+    }
+
+    /// Spawn a long-lived adb command whose stdout can be read line by line
+    /// (logcat --follow, screenrecord streams).
+    pub fn spawn_stream(&self, args: &[&str]) -> Result<std::process::Child, String> {
+        let mut c = self.base();
+        c.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        c.spawn().map_err(|e| format!("adb {}: {e}", args.join(" ")))
+    }
+
+    /// Best-effort emulator shutdown; harmless for physical devices.
+    pub fn emu_kill(&self) -> bool {
+        self.try_out(&["emu", "kill"]).is_some()
+    }
+
+
     pub fn booted(&self) -> bool {
         self.sh_try("getprop sys.boot_completed").as_deref() == Some("1")
     }
@@ -160,5 +270,29 @@ pub fn warm_server() {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_targets_with_default_port() {
+        assert_eq!(normalize_target("192.168.1.20"), "192.168.1.20:5555");
+        assert_eq!(normalize_target("phone:5556"), "phone:5556");
+        assert_eq!(normalize_target("emulator-5554"), "emulator-5554");
+    }
+
+    #[test]
+    fn parses_emulator_serials_only() {
+        assert_eq!(parse_emulator_port("emulator-5554"), Some(5554));
+        assert_eq!(parse_emulator_port("192.168.1.20:5555"), None);
+        assert_eq!(parse_emulator_port("R58M12345"), None);
+    }
+
+    #[test]
+    fn host_arch_is_known() {
+        assert!(!host_arch().is_empty());
     }
 }

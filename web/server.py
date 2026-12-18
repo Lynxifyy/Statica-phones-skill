@@ -386,9 +386,11 @@ def perf_preset(d, res: Optional[str], fps: Optional[str]) -> None:
     if fps and fps != "none":
         for k in ("min_refresh_rate", "max_refresh_rate", "peak_refresh_rate"):
             cmds.append(["shell", "settings", "put", "system", k, fps])
+        cmds.append(["shell", "settings", "put", "global", "game_driver_fps_cap", fps])
     elif fps == "none":
-        for k in ("min_refresh_rate", "max_refresh_rate", "peak_refresh_rate", "game_driver_fps_cap"):
+        for k in ("min_refresh_rate", "max_refresh_rate", "peak_refresh_rate"):
             cmds.append(["shell", "settings", "delete", "system", k])
+        cmds.append(["shell", "settings", "delete", "global", "game_driver_fps_cap"])
     for c in cmds:
         sh([str(ADB), "-s", serial] + c, timeout=20)
 
@@ -446,7 +448,7 @@ class Handler(BaseHTTPRequestHandler):
         path = u.path.rstrip("/") or "/"
 
         # ---- static site + recorded clips
-        if not path.startswith("/api/"):
+        if path != "/api" and not path.startswith("/api/"):
             if path == "/":
                 self._serve_file(SITE / "index.html")
             elif path.startswith("/rec/"):
@@ -529,7 +531,7 @@ class Handler(BaseHTTPRequestHandler):
         elif what == "deactivate":
             self._json(deactivate(did))
         elif what == "wipe":
-            dev["wipe"] = True
+            d["wipe"] = True
             devices = load_devices(); devices[did] = dev; save_devices(devices)
             self._json({"ok": True, "note": "will wipe data on next activation"})
         elif what == "create":
@@ -562,7 +564,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True})
         elif what == "text":
             data = json.loads(body or b"{}")
-            adb(d, "shell", "input", "text", urllib.parse.quote(data.get("text", "")))
+            # `input text` uses %s for a literal space; %20 would be typed verbatim.
+            text = str(data.get("text", "")).replace(" ", "%s")
+            adb(d, "shell", "input", "text", text)
             self._json({"ok": True})
         elif what == "launch":
             data = json.loads(body or b"{}")
@@ -584,24 +588,43 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(body or b"{}")
             perf_preset(d, data.get("res"), str(data.get("fps") or "") or None)
             self._json({"ok": True})
+        elif what == "shell":
+            data = json.loads(body or b"{}")
+            cmd = str(data.get("cmd") or "")
+            if not cmd.strip():
+                self._json({"error": "empty command"}, 400); return
+            rc, out = sh([str(ADB), "-s", serial_of(d), "shell", cmd], timeout=120)
+            self._json({"ok": rc == 0, "exit": rc, "out": out})
         else:
             self._json({"error": "unknown api"}, 404)
 
     def _install_apk(self, d, body: bytes, filename: str) -> Optional[str]:
-        apk = DATA / f"upload-{int(time.time())}.apk"
+        name = os.path.basename(urllib.parse.unquote(filename or "app.apk")) or "app.apk"
+        apk = DATA / f"upload-{int(time.time())}-{name}"
         apk.write_bytes(body)
-        rc, out = sh([str(ADB), "-s", serial_of(d), "install", "-r", "-g", "-t", str(apk)], timeout=120)
-        apk.unlink(missing_ok=True)
+        pkg = apk_package(apk)
+        # A ~480 MB APK under TCG can take several minutes.
+        rc, out = sh([str(ADB), "-s", serial_of(d), "install", "-r", "-g", "-t", str(apk)], timeout=900)
         if rc != 0 or "Success" not in out:
+            log(f"install failed for {name}: {out.strip()[:400]}")
+            apk.unlink(missing_ok=True)
             return None
-        r = sh([str(ADB), "-s", serial_of(d), "shell", "pm", "list", "packages", "-3"])
-        return (r[1].split("package:")[-1].strip() if r[0] == 0 else None)
+        if not pkg:
+            r = sh([str(ADB), "-s", serial_of(d), "shell", "pm", "list", "packages", "-3"])
+            if r[0] == 0:
+                lines = [ln.split("package:")[-1].strip() for ln in r[1].splitlines() if ln.startswith("package:")]
+                pkg = lines[-1] if lines else None
+        apk.unlink(missing_ok=True)
+        return pkg
+
 
     def _mjpg(self, d):
         log(f"mjpg start for {d.get('id')}")
+        self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=stframe")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
         self.end_headers()
         try:
             self.wfile.flush()
@@ -623,10 +646,31 @@ class Handler(BaseHTTPRequestHandler):
 
 
 
+def aapt2() -> Optional[Path]:
+    bt = ANDROID_HOME / "build-tools"
+    if not bt.is_dir():
+        return None
+    cands = sorted((p / "aapt2") for p in bt.iterdir() if (p / "aapt2").is_file())
+    return cands[-1] if cands else None
+
+
+def apk_package(apk: Path) -> Optional[str]:
+    a = aapt2()
+    if not a:
+        return None
+    rc, out = sh([str(a), "dump", "badging", str(apk)], timeout=60)
+    if rc != 0:
+        return None
+    m = re.search(r"package: name='([^']+)'", out)
+    return m.group(1) if m else None
+
+
 def screen_size(d):
     rc, out = adb(d, "shell", "wm", "size")
     if rc == 0:
-        m = re.search(r"(\d+)x(\d+)", out)
+        m = (re.search(r"Override size:\s*(\d+)x(\d+)", out)
+             or re.search(r"Physical size:\s*(\d+)x(\d+)", out)
+             or re.search(r"(\d+)x(\d+)", out))
         if m:
             return int(m.group(1)), int(m.group(2))
     return 1080, 2400

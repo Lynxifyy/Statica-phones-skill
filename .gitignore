@@ -5,3 +5,8 @@ statica-report/
 target/
 bin/
 statica-fixtures/
+
+# Python caches and agent-local memory
+__pycache__/
+*.pyc
+.openhands/

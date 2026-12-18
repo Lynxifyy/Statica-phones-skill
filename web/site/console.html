@@ -39,7 +39,7 @@
     <div>
       <div id="screen">
         <img id="stream" data-live="1" alt="streaming…" src="">
-        <div style="position:absolute;top:8px;right:8px;z-index:6;background:rgba(0,8,14,.7);border:1px solid var(--green);color:var(--green);font-size:10px;padding:2px 8px;pointer-events:none">LIVE · poll ~8s</div>
+        <div style="position:absolute;top:8px;right:8px;z-index:6;background:rgba(0,8,14,.7);border:1px solid var(--green);color:var(--green);font-size:10px;padding:2px 8px;pointer-events:none">LIVE · MJPEG</div>
         <div id="logOverlay" class="min"><div class="bar" style="pointer-events:auto;cursor:pointer" id="overlayBar">
           <b style="color:var(--green);font-size:11px">LOGCAT ▾</b><span style="color:var(--dim)">livelog</span>
         </div><div id="overlayBody"></div></div>
@@ -80,9 +80,18 @@
         <button class="btn ghost" type="submit" style="padding:8px 12px">LAUNCH</button>
       </form>
       <form class="row" id="installForm">
-        <input type="file" id="apkFile" accept=".apk" style="min-width:0;flex:1">
+        <input type="file" id="apkFile" accept=".apk,.apks,.xapk" style="min-width:0;flex:1">
         <button class="btn ghost" type="submit" style="padding:8px 12px">INSTALL APK</button>
       </form>
+
+      <div class="log-panel">
+        <div class="bar"><b style="color:var(--green);letter-spacing:1px">TERMINAL</b><span style="color:var(--dim);font-size:11px">adb shell</span></div>
+        <div id="termView" style="height:150px;overflow:auto;background:#05080f;padding:8px 10px;font-family:var(--mono);font-size:12px;white-space:pre-wrap"></div>
+        <form class="row" id="termForm" style="margin:0">
+          <input id="termCmd" placeholder="command, e.g. pm list packages -3" autocomplete="off" spellcheck="false">
+          <button class="btn ghost" type="submit" style="padding:8px 12px">RUN</button>
+        </form>
+      </div>
 
       <div class="log-panel">
         <div class="bar" style="cursor:pointer" id="gameBar">
@@ -198,12 +207,16 @@ async function init() {
     $(".console-grid").style.display = "";
     $("#gameBox").style.display = "";
     $("#screen").style.display = "";
-    $("#stream").src = `/api/devices/${DEV}/shot?t=${Date.now()}`;
+    const img = $("#stream");
+    img.dataset.live = "1";
+    img.src = `/api/devices/${DEV}/stream.mjpg`;
+    img.onerror = () => { img.dataset.live = ""; };
     $msg(`streaming <span class="ok">${DEV}</span> — live framebuffer`);
     pollLog();
     setInterval(pollLog, 2500);
+    // If the MJPEG stream drops, fall back to periodic stills.
     setInterval(() => {
-      if ($("#stream").dataset.live) $("#stream").src = `/api/devices/${DEV}/shot?t=${Date.now()}`;
+      if (!img.dataset.live) img.src = `/api/devices/${DEV}/shot?t=${Date.now()}`;
     }, 5000);
   } else {
     enterSetup(devices);
@@ -299,6 +312,23 @@ $("#installForm").addEventListener("submit", async (e) => {
   }).then((x) => x.json());
   $msg(r.ok ? `installed <span class="ok">${r.package}</span>` : `install failed`);
   $("#pkg").value = r.package || "";
+});
+
+$("#termForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const cmd = $("#termCmd").value.trim();
+  if (!cmd) return;
+  const view = $("#termView");
+  view.textContent += `$ ${cmd}\n`;
+  try {
+    const r = await postDevice(DEV, "shell", { cmd });
+    const out = r.out || "";
+    view.textContent += out + (out && !out.endsWith("\n") ? "\n" : "");
+  } catch (err) {
+    view.textContent += `error: ${err.message}\n`;
+  }
+  view.scrollTop = view.scrollHeight;
+  $("#termCmd").value = "";
 });
 
 init();

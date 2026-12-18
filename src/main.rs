@@ -36,6 +36,14 @@ fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
     }
 }
 
+fn take_values(args: &mut Vec<String>, name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Some(v) = take_value(args, name) {
+        out.push(v);
+    }
+    out
+}
+
 fn positional(args: &[String]) -> Vec<String> {
     args.iter()
         .filter(|a| !a.starts_with("--") && *a != "-h" && *a != "-V")
@@ -47,73 +55,105 @@ fn usage() -> &'static str {
     "statica — disposable virtual phone for AI agents
 
 USAGE
-  statica [--json] [--port N] [--serial S] <command> [args]
+  statica [--json] [--serial S | --port N] <command> [args]
 
 DEVICE
-  up [--api N] [--image default|aosp_atd|google_atd] [--abi x86_64|arm64-v8a]
-     [--port P] [--memory MB] [--cores N] [--timeout S] [--snapshot|--fast] [--wipe]
-  setup [--fast]                one-shot bring-up: checks, AVD, boot, wifi, game mode
+  up [--api N] [--image default|aosp_atd|google_atd|google_apis|google_apis_playstore]
+     [--abi x86_64|arm64-v8a] [--device PROFILE] [--gpu MODE] [--audio]
+     [--camera-back none|emulated|webcam0] [--camera-front ...] [--storage MB]
+     [--writable-system] [--port P] [--memory MB] [--cores N] [--timeout S]
+     [--snapshot|--fast] [--wipe]
+  setup [--fast]                one-shot bring-up
+  connect HOST[:PORT]           attach to a physical phone or Redroid/Waydroid
+  disconnect [SERIAL]           detach an adb-connect target
   down [--all]                  stop the device(s)
   wait [--timeout S]            block until boot completes
   status                        devices with android/api/abi/boot state
-  doctor                        host and SDK readiness checks
+  doctor                        host, SDK, arch/ABI and AVD readiness
   avds                          list created AVDs
 
 APPS
-  install [--replace-system] <apk|dir>...
+  install [--replace-system] [--pkg P] <apk|.apks|.xapk|.obb|.mcpack|dir>...
   uninstall <package>
   clear <package>               wipe app data
   launch <package> [--timeout S]
   stop <package>                force-stop
   preflight <apk>               package/minSdk/ABI checks before install
-  grant <package> <permission>  pm grant (runtime perm, e.g. android.permission.CAMERA)
-  revoke <package> <permission> pm revoke
+  grant <package> <permission>  runtime permission (pm grant)
+  revoke <package> <permission>
   perms <package>               list granted runtime permissions
+  appops <package> <op> <allow|deny|ignore|default|reset>
+  accessibility <service> [--off]
+  whitelist <package> [--off]   Doze/battery whitelist
+  intent -a ACTION [-d URI] [-t MIME] [-n PKG/ACT] [-p PKG] [--es K V]...
   broadcast <action> [--pkg P] [--extra K V]...
-  backup <package> <file>       export app data (run-as tar | adb backup)
-  restore <package> <file>      import app data (adb restore)
+  backup <package> <file> | restore <package> <file>
 
 OBSERVE
   shot [file.png]               screenshot
-  ui [--timeout S] [--partial]  accessibility tree (bounded, partial on huge trees)
+  ui [--timeout S] [--partial]  accessibility tree (nested, full attributes)
   dismiss                       close ANR dialogs
-  logs [--crash] [--pkg P] [--engine unity|unreal|godot|flutter|cocos|libgdx] [--lines N]
+  logs [--crash] [--pkg P] [--engine E] [--tag T]... [--follow]
+       [--since T] [--level E|W|I|D] [--clear] [--lines N]
   health                        battery, memory, storage, uptime
+  notifications | windows | clipboard get|set TEXT
   record <file.mp4> [--seconds N]
-  frames <package>              frames rendered by the app
-  display                       framebuffer size and whether it is rendering
-  media [package]               media-session state (playing/paused) for playback asserts
-  ls <remote>                   device-side file listing
+  frames <package> | display | media [package] | ls <remote>
 
 INPUT
   tap X Y | tap-text TEXT | swipe X1 Y1 X2 Y2 [ms] | text STR | key CODE
   wait-text TEXT [--timeout S]
+  gesture long-press X Y [ms] | double-tap X Y | drag X1 Y1 X2 Y2 [ms]
+          scroll up|down|left|right [px]
+  sendevent FILE                replay raw sendevent lines (multi-touch)
+
+TERMINAL
+  shell [-t|--interactive] [cmd...]   one-shot or persistent PTY
+  run-bin FILE [args...] [--timeout S]   push+chmod+execute in /data/local/tmp
+  instrument COMPONENT [--es K V]...     am instrument -w (JUnit/Espresso)
+  caps | profile <package>               GLES/Vulkan/ABI/display | meminfo+gfxinfo
+  forward LOCAL REMOTE | reverse REMOTE LOCAL   adb port forwarding
 
 GAME
-  game res high|low|native [WxH DENSITY]
+  game res high|low|native [WxH DENSITY]   low keeps the native aspect ratio
   game fps 24|30|60|none
   game mode game|normal
-  game logcat [engine]
+  game logcat [unity|unreal|godot|flutter|cocos|libgdx|bedrock|berry|pojav]
   game status
 
+SENSORS / TELEPHONY
+  sensor <name> <v...> | sensor finger <id>|remove
+  sms <number> <text> | call <number> | call end [number]
+  airplane on|off | battery <level> [charging|discharging|full] | battery reset
+  rotate auto|portrait|landscape|reverse-portrait|reverse-landscape
+  setting get|put|delete <system|secure|global> KEY [VALUE]
+
 EVIDENCE
-  smoke --apk F [--pkg P] [--out D] [--dwell S]
+  smoke --apk F [--apk F2] [--split-dir D] [--pkg P] [--out D] [--dwell S]
+        [--launch-timeout S] [--ui-timeout S] [--action CMD]...
   bench [--iterations N]
 
 DEVICE CONTROL
-  geo LAT LON | net [proxy HOST:PORT|off|status | delay/speed/status ...] | shell <cmd...>
+  geo LAT LON | net [proxy HOST:PORT|off|status | delay/speed/status ...]
   pull <remote> <local> | push <local> <remote>
-"
+  scrcpy [args...]              low-latency mirroring when scrcpy is installed
+  "
 }
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let json = take_flag(&mut args, "--json");
-    let port: u16 = take_value(&mut args, "--port")
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(avd::DEFAULT_PORT);
-    let serial = take_value(&mut args, "--serial")
-        .unwrap_or_else(|| format!("emulator-{port}"));
+    let port_global: Option<u16> = take_value(&mut args, "--port").and_then(|p| p.parse().ok());
+    let (serial, port) = match take_value(&mut args, "--serial") {
+        Some(s) => {
+            let p = adb::parse_emulator_port(&s);
+            (s, p)
+        }
+        None => {
+            let p = port_global.unwrap_or(avd::DEFAULT_PORT);
+            (format!("emulator-{p}"), Some(p))
+        }
+    };
     let ctx = Ctx { serial, port, json };
 
     if take_flag(&mut args, "-h") || take_flag(&mut args, "--help") || args.is_empty() {
@@ -142,7 +182,11 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             let api = take_value(&mut args, "--api").and_then(|v| v.parse().ok());
             let image = take_value(&mut args, "--image");
             let abi = take_value(&mut args, "--abi");
-            let port = take_value(&mut args, "--port").and_then(|v| v.parse().ok());
+            let playstore = take_flag(&mut args, "--playstore");
+            let google = take_flag(&mut args, "--google");
+            let port = take_value(&mut args, "--port")
+                .and_then(|v| v.parse().ok())
+                .or(ctx.port);
             let memory = take_value(&mut args, "--memory")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(2048);
@@ -154,6 +198,15 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
                 .unwrap_or(1800);
             let snapshot = take_flag(&mut args, "--snapshot") || take_flag(&mut args, "--fast");
             let wipe = take_flag(&mut args, "--wipe");
+            let image = image.or_else(|| {
+                if playstore {
+                    Some("google_apis_playstore".to_string())
+                } else if google {
+                    Some("google_apis".to_string())
+                } else {
+                    None
+                }
+            });
             cmd::up(
                 ctx,
                 &cmd::UpOpts {
@@ -166,6 +219,17 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
                     timeout,
                     snapshot,
                     wipe,
+                    device: take_value(&mut args, "--device")
+                        .unwrap_or_else(|| avd::DEFAULT_DEVICE.to_string()),
+                    gpu: take_value(&mut args, "--gpu")
+                        .unwrap_or_else(|| avd::DEFAULT_GPU.to_string()),
+                    audio: take_flag(&mut args, "--audio"),
+                    camera_back: take_value(&mut args, "--camera-back")
+                        .unwrap_or_else(|| "none".to_string()),
+                    camera_front: take_value(&mut args, "--camera-front")
+                        .unwrap_or_else(|| "none".to_string()),
+                    storage_mb: take_value(&mut args, "--storage").and_then(|v| v.parse().ok()),
+                    writable_system: take_flag(&mut args, "--writable-system"),
                 },
             )
         }
@@ -189,11 +253,12 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
         "avds" => cmd::avds(ctx),
         "install" => {
             let replace_system = take_flag(&mut args, "--replace-system");
+            let pkg = take_value(&mut args, "--pkg");
             let paths = positional(&args);
             if paths.is_empty() {
-                return Err("install needs at least one apk or directory".into());
+                return Err("install needs at least one apk, bundle, or directory".into());
             }
-            cmd::install(ctx, &paths, replace_system)
+            cmd::install(ctx, &paths, replace_system, pkg.as_deref())
         }
         "uninstall" => {
             let p = positional(&args);
@@ -333,23 +398,66 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             let lines = take_value(&mut args, "--lines")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(400);
-            cmd::logs(ctx, crash, pkg.as_deref(), lines, engine.as_deref())
+            let follow = take_flag(&mut args, "--follow") || take_flag(&mut args, "-f");
+            let since = take_value(&mut args, "--since");
+            let level = take_value(&mut args, "--level").and_then(|v| v.chars().next());
+            let tags = take_values(&mut args, "--tag");
+            let clear = take_flag(&mut args, "--clear");
+            cmd::logs(
+                ctx,
+                &cmd::LogOpts {
+                    crash,
+                    pkg,
+                    lines,
+                    engine,
+                    tags,
+                    follow,
+                    since,
+                    level,
+                    clear,
+                },
+            )
         }
         "shell" => {
+            let interactive = take_flag(&mut args, "--interactive") || take_flag(&mut args, "-t");
             let cmdline = positional(&args).join(" ");
-            if cmdline.is_empty() {
-                return Err("shell needs a command".into());
+            if cmdline.is_empty() && !interactive {
+                return Err("shell needs a command (or -t for an interactive PTY)".into());
             }
-            cmd::shell(ctx, &cmdline)
+            let command = if cmdline.is_empty() { None } else { Some(cmdline.as_str()) };
+            cmd::shell(ctx, command, interactive)
         }
         "smoke" => {
-            let apk = take_value(&mut args, "--apk").ok_or("smoke needs --apk FILE")?;
+            let apks = take_values(&mut args, "--apk");
+            let split_dir = take_value(&mut args, "--split-dir");
+            if apks.is_empty() && split_dir.is_none() {
+                return Err("smoke needs --apk FILE (repeatable) or --split-dir DIR".into());
+            }
             let pkg = take_value(&mut args, "--pkg");
             let out = take_value(&mut args, "--out").unwrap_or_else(|| "statica-report".into());
             let dwell = take_value(&mut args, "--dwell")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(5);
-            cmd::smoke(ctx, &apk, pkg.as_deref(), &PathBuf::from(out), dwell)
+            let launch_timeout = take_value(&mut args, "--launch-timeout")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60);
+            let ui_timeout = take_value(&mut args, "--ui-timeout")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(15);
+            let actions = take_values(&mut args, "--action");
+            cmd::smoke(
+                ctx,
+                &cmd::SmokeOpts {
+                    apks,
+                    split_dir,
+                    pkg,
+                    out: PathBuf::from(out),
+                    dwell,
+                    launch_timeout,
+                    ui_timeout,
+                    actions,
+                },
+            )
         }
         "preflight" => {
             let p = positional(&args);
@@ -417,6 +525,111 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
                 .unwrap_or(5);
             cmd::bench(ctx, iters)
         }
+        "connect" => {
+            let p = positional(&args);
+            let target = p.first().ok_or("connect needs HOST[:PORT]")?;
+            cmd::connect(ctx, target)
+        }
+        "disconnect" => {
+            let p = positional(&args);
+            cmd::disconnect(ctx, p.first().map(|s| s.as_str()))
+        }
+        "intent" => cmd::intent(ctx, &args),
+        "appops" => {
+            let p = positional(&args);
+            let pkg = p.first().ok_or("appops needs PACKAGE")?;
+            let op = p.get(1).ok_or("appops needs an operation, e.g. SYSTEM_ALERT_WINDOW")?;
+            let mode = p.get(2).ok_or("appops needs allow|deny|ignore|default|reset")?;
+            cmd::appops(ctx, pkg, op, mode)
+        }
+        "accessibility" => {
+            let off = take_flag(&mut args, "--off");
+            let p = positional(&args);
+            cmd::accessibility(ctx, p.first().map(|s| s.as_str()), off)
+        }
+        "whitelist" => {
+            let off = take_flag(&mut args, "--off");
+            let p = positional(&args);
+            let pkg = p.first().ok_or("whitelist needs a package")?;
+            cmd::whitelist(ctx, pkg, off)
+        }
+        "forward" => {
+            if args.iter().any(|a| a == "--list") {
+                return cmd::forward(ctx, "--list", "");
+            }
+            let p = positional(&args);
+            if p.len() < 2 {
+                return Err("forward needs LOCAL REMOTE (e.g. tcp:8080 tcp:8080)".into());
+            }
+            cmd::forward(ctx, &p[0], &p[1])
+        }
+        "reverse" => {
+            if args.iter().any(|a| a == "--list") {
+                return cmd::reverse(ctx, "--list", "");
+            }
+            let p = positional(&args);
+            if p.len() < 2 {
+                return Err("reverse needs REMOTE LOCAL (e.g. tcp:8080 tcp:8080)".into());
+            }
+            cmd::reverse(ctx, &p[0], &p[1])
+        }
+        "instrument" => {
+            if args.is_empty() {
+                return Err("instrument needs a runner component (pkg/runner)".into());
+            }
+            let component = args.remove(0);
+            cmd::instrument(ctx, &component, &args)
+        }
+        "caps" => cmd::caps(ctx),
+        "profile" => {
+            let p = positional(&args);
+            let pkg = p.first().ok_or("profile needs a package")?;
+            cmd::profile(ctx, pkg)
+        }
+        "run-bin" => {
+            let timeout = take_value(&mut args, "--timeout").and_then(|v| v.parse().ok());
+            if args.is_empty() {
+                return Err("run-bin needs a local binary".into());
+            }
+            let file = args.remove(0);
+            cmd::run_bin(ctx, &file, &args, timeout)
+        }
+        "sensor" => cmd::sensor(ctx, &positional(&args)),
+        "sms" => {
+            let p = positional(&args);
+            let number = p.first().ok_or("sms needs a number")?;
+            let text = p[1..].join(" ");
+            if text.is_empty() {
+                return Err("sms needs message text".into());
+            }
+            cmd::sms(ctx, number, &text)
+        }
+        "call" => cmd::call(ctx, &positional(&args)),
+        "airplane" => {
+            let p = positional(&args);
+            match p.first().map(|s| s.as_str()) {
+                Some("on") => cmd::airplane(ctx, true),
+                Some("off") => cmd::airplane(ctx, false),
+                _ => Err("airplane needs on|off".into()),
+            }
+        }
+        "battery" => cmd::battery(ctx, &positional(&args)),
+        "rotate" => {
+            let p = positional(&args);
+            let mode = p.first().ok_or("rotate needs auto|portrait|landscape")?;
+            cmd::rotate(ctx, mode)
+        }
+        "notifications" => cmd::notifications(ctx),
+        "windows" => cmd::windows(ctx),
+        "clipboard" => cmd::clipboard(ctx, &positional(&args)),
+        "setting" => cmd::setting(ctx, &positional(&args)),
+        "gesture" => cmd::gesture(ctx, &positional(&args)),
+        "sendevent" => {
+            let p = positional(&args);
+            let file = p.first().ok_or("sendevent needs a script file")?;
+            cmd::sendevent(ctx, file)
+        }
+        "scrcpy" => cmd::scrcpy(ctx, &args),
         other => Err(format!("unknown command {other:?}; run `statica --help`")),
     }
 }

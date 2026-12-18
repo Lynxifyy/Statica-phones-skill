@@ -110,30 +110,43 @@ uniform. It keeps going after a launch failure so the crash evidence still lands
 
 | Command | Purpose |
 | --- | --- |
-| `up [--api N] [--image default\|aosp_atd\|google_atd] [--abi A] [--port P] [--memory MB] [--cores N] [--timeout S] [--snapshot] [--wipe]` | Boot or reuse a device; prints serial |
+| `up [--api N] [--image default\|aosp_atd\|google_atd\|google_apis\|google_apis_playstore] [--abi A] [--device PROFILE] [--gpu MODE] [--audio] [--camera-back M] [--camera-front M] [--storage MB] [--writable-system] [--port P] [--memory MB] [--cores N] [--timeout S] [--snapshot] [--wipe]` | Boot or reuse a device; prints serial |
+| `connect HOST[:PORT]` / `disconnect [SERIAL]` | Attach a physical phone or Redroid/Waydroid container |
 | `down [--all]` | Stop device(s) |
 | `wait [--timeout S]` | Block until boot completes |
 | `status` | Devices with Android version, API, ABI, boot flag |
-| `doctor` | SDK, adb, emulator, JDK, GPU, CPU, AVD checks |
+| `doctor` | SDK, adb, emulator, JDK, host arch, ABI warnings, AVD checks |
 | `avds` | List AVDs |
 | `preflight <apk>` | Package/minSdk/ABI checks before install |
-| `install <apk\|dir>...` | Install APK(s), including split directories |
+| `install [--pkg P] <apk\|.apks\|.xapk\|.obb\|.mcpack\|dir>...` | Apps, split bundles, OBB data, Minecraft packs |
 | `uninstall <pkg>` / `clear <pkg>` | Remove an app / wipe its data |
 | `launch <pkg> [--timeout S]` / `stop <pkg>` | Start / force-stop |
+| `intent -a A [-d URI] [-t MIME] [-n PKG/ACT] [--es K V]...` | Deep links and typed intent extras |
+| `grant` / `revoke` / `perms` | Runtime permissions |
+| `appops <pkg> <op> <mode>` / `accessibility <svc>` / `whitelist <pkg>` | Overlay/all-files app-ops, accessibility, Doze |
 | `shot [file.png]` | Screenshot |
-| `ui` | Accessibility tree |
+| `ui [--partial]` | Nested accessibility tree with scrollable/checked/enabled/selected |
 | `display` | Framebuffer size and liveness |
 | `frames <pkg>` | Frames rendered |
 | `tap X Y` / `tap-text TEXT` / `swipe ...` / `text STR` / `key CODE` | Input |
+| `gesture long-press\|double-tap\|drag\|scroll` / `sendevent FILE` | Richer gestures; raw multi-touch replay |
 | `wait-text TEXT [--timeout S]` | Wait for text to appear |
 | `dismiss` | Close "isn't responding" dialogs |
-| `logs [--crash] [--pkg P] [--lines N]` | logcat, or crash blocks |
+| `logs [--crash] [--pkg P] [--follow] [--since T] [--level E\|W\|I\|D] [--tag T]... [--engine E] [--clear]` | logcat snapshot or live filtered stream |
+| `shell [-t] [cmd...]` / `run-bin FILE [args...] [--timeout S]` | One-shot shell, interactive PTY, native binary |
+| `instrument COMPONENT [--es K V]...` | `am instrument -w` (JUnit/Espresso/UIAutomator) |
+| `caps` / `profile <pkg>` | GLES/Vulkan/ABI/display / meminfo + gfxinfo |
+| `forward LOCAL REMOTE` / `reverse REMOTE LOCAL` | adb port forwarding |
 | `health` | Battery, memory, storage, uptime |
 | `record <file.mp4> [--seconds N]` | Screen recording |
-| `geo LAT LON` / `net [delay\|speed\|status ...]` | Emulated GPS / network shaping |
+| `geo LAT LON` / `net [...]` | Emulated GPS / network shaping |
+| `sensor NAME V...` / `sensor finger ID` | Accelerometer, gyro, light, fingerprint |
+| `sms NUMBER TEXT` / `call NUMBER` / `airplane on\|off` / `battery LEVEL` / `rotate MODE` | Telephony and system state |
+| `setting get\|put\|delete <ns> KEY [VALUE]` | Dark mode, locale, font scale, animations |
+| `notifications` / `windows` / `clipboard get\|set TEXT` | Shade, focus/overlays, clipboard |
 | `pull <remote> <local>` / `push <local> <remote>` | File transfer |
-| `shell <cmd...>` | Arbitrary adb shell command |
-| `smoke --apk F [--pkg P] [--out D] [--dwell S]` | Evidence gate |
+| `scrcpy [args...]` | Low-latency mirroring if scrcpy is installed |
+| `smoke --apk F [--apk F2] [--split-dir D] [--pkg P] [--out D] [--dwell S] [--launch-timeout S] [--ui-timeout S] [--action CMD]...` | Evidence gate |
 | `bench [--iterations N]` | Latency of adb operations on this host |
 
 Every command accepts `--json` for machine-readable output, and `--port N` / `--serial S` to pick a
@@ -152,6 +165,11 @@ The guest is defined by three coordinates passed to `up`:
   - `google_atd` / `google_apis` — includes Play services; needed for FCM, Maps, or Google sign-in.
     Allocate at least 3 GB.
 - **Guest ABI** (`--abi x86_64` or `arm64-v8a`): must match the APK's native libraries.
+  The SDK emulator on an x86_64 host can only execute x86 guests; `up --abi arm64-v8a`
+  fails fast with that explanation. For arm64-only apps (Minecraft Bedrock, most modern
+  games) attach a real phone or an arm64 Redroid/Waydroid container instead:
+  `statica connect phone.local:5555`, then `statica --serial phone.local:5555 install app.apk`.
+  `doctor` warns about any AVD whose guest ABI this host cannot boot.
 
 For a second device at the same time, pass `--port 5556` and use `--port 5556` on every command.
 
@@ -223,5 +241,5 @@ Not verified, and not claimed: iOS, Play Store sign-in, hardware sensors, snapsh
   no matching ABIs, disk pressure, snapshot errors) and their fixes.
 - **`scripts/bootstrap.sh`** — idempotent SDK install plus CLI build.
 - **`scripts/statica`** — Rust CLI wrapper (builds on first use).
-- **`scripts/phone.sh`** — bash implementation of the same lifecycle, no Rust needed.
+- **`scripts/phone.sh`** — original bash lifecycle (subset of commands), no Rust needed.
 - **`tests/make-fixtures.sh`** — builds `hello.apk` and `crash.apk` to prove a device works.

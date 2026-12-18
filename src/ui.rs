@@ -7,7 +7,14 @@ pub struct Node {
     pub package: String,
     pub clickable: bool,
     pub focused: bool,
+    pub scrollable: bool,
+    pub checkable: bool,
+    pub checked: bool,
+    pub enabled: bool,
+    pub selected: bool,
+    pub password: bool,
     pub bounds: (i32, i32, i32, i32),
+    pub depth: usize,
 }
 
 impl Node {
@@ -34,16 +41,37 @@ impl Node {
     pub fn exact(&self, q: &str) -> bool {
         self.text.eq_ignore_ascii_case(q) || self.desc.eq_ignore_ascii_case(q)
     }
+
+    pub fn meaningful(&self) -> bool {
+        !(self.text.is_empty() && self.desc.is_empty() && self.id.is_empty())
+    }
 }
 
-/// Extract every `<node ...>` element. uiautomator emits a flat list with nested
-/// bounds, so attribute scanning is enough and avoids an XML dependency.
+/// Extract every `<node ...>` element while preserving tree depth. uiautomator
+/// emits a nested hierarchy; we track `<node>`/`</node>` so callers can render
+/// parent/child structure instead of a flat list. Attribute scanning avoids an
+/// XML dependency.
 pub fn parse(xml: &str) -> Vec<Node> {
     let mut nodes = Vec::new();
     let bytes = xml.as_bytes();
     let mut i = 0;
-    while let Some(pos) = xml[i..].find("<node") {
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let rest = &xml[i..];
+        if rest.starts_with("</node") {
+            depth = depth.saturating_sub(1);
+            i += rest.find('>').map(|p| p + 1).unwrap_or(rest.len());
+            continue;
+        }
+        let Some(pos) = rest.find("<node") else {
+            break;
+        };
         let start = i + pos;
+        let after = xml[start + 5..].chars().next();
+        if !matches!(after, Some(c) if c == '>' || c == '/' || c.is_whitespace()) {
+            i = start + 5;
+            continue;
+        }
         let mut j = start + 5;
         let mut quote = 0u8;
         while j < bytes.len() {
@@ -63,7 +91,11 @@ pub fn parse(xml: &str) -> Vec<Node> {
             break;
         }
         let tag = &xml[start..j];
-        let mut n = Node::default();
+        let mut n = Node {
+            depth,
+            enabled: true,
+            ..Node::default()
+        };
         for (k, v) in attrs(tag) {
             match k.as_str() {
                 "text" => n.text = unescape(&v),
@@ -73,11 +105,21 @@ pub fn parse(xml: &str) -> Vec<Node> {
                 "package" => n.package = v,
                 "clickable" => n.clickable = v == "true",
                 "focused" => n.focused = v == "true",
+                "scrollable" => n.scrollable = v == "true",
+                "checkable" => n.checkable = v == "true",
+                "checked" => n.checked = v == "true",
+                "enabled" => n.enabled = v == "true",
+                "selected" => n.selected = v == "true",
+                "password" => n.password = v == "true",
                 "bounds" => n.bounds = parse_bounds(&v).unwrap_or((0, 0, 0, 0)),
                 _ => {}
             }
         }
+        let self_closing = tag.trim_end().ends_with('/');
         nodes.push(n);
+        if !self_closing {
+            depth += 1;
+        }
         i = j + 1;
     }
     nodes
@@ -163,10 +205,11 @@ pub fn find<'a>(nodes: &'a [Node], q: &str) -> Option<&'a Node> {
 pub fn render(nodes: &[Node]) -> String {
     let mut out = String::new();
     for n in nodes {
-        if n.text.is_empty() && n.desc.is_empty() && n.id.is_empty() {
+        if !n.meaningful() {
             continue;
         }
         let (x1, y1, x2, y2) = n.bounds;
+        out.push_str(&"  ".repeat(n.depth));
         out.push_str(&format!(
             "[{x1},{y1}][{x2},{y2}] {}{}{}{}",
             n.class.rsplit('.').next().unwrap_or(&n.class),
@@ -174,11 +217,22 @@ pub fn render(nodes: &[Node]) -> String {
             if n.desc.is_empty() { "".to_string() } else { format!(" desc={:?}", n.desc) },
             if n.id.is_empty() { "".to_string() } else { format!(" id={}", n.id) },
         ));
-        if n.clickable {
-            out.push_str(" clickable");
+        for (on, name) in [
+            (n.clickable, "clickable"),
+            (n.focused, "focused"),
+            (n.scrollable, "scrollable"),
+            (n.checked, "checked"),
+            (n.selected, "selected"),
+            (n.password, "password"),
+            (n.checkable, "checkable"),
+        ] {
+            if on {
+                out.push(' ');
+                out.push_str(name);
+            }
         }
-        if n.focused {
-            out.push_str(" focused");
+        if !n.enabled {
+            out.push_str(" disabled");
         }
         out.push('\n');
     }
@@ -191,9 +245,9 @@ mod tests {
 
     const XML: &str = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
 <hierarchy rotation="0">
-  <node index="0" text="" resource-id="android:id/decor_content_parent" class="android.widget.FrameLayout" package="com.example" content-desc="" clickable="false" focused="false" bounds="[0,0][1080,2400]">
-    <node index="0" text="Statica Phone OK" resource-id="" class="android.widget.TextView" package="com.example" content-desc="" clickable="false" focused="false" bounds="[48,96][1032,194]" />
-    <node index="1" text="TAP ME" resource-id="com.example:id/button" class="android.widget.Button" package="com.example" content-desc="tap counter" clickable="true" focused="false" bounds="[48,271][1032,397]" />
+  <node index="0" text="" resource-id="android:id/decor_content_parent" class="android.widget.FrameLayout" package="com.example" content-desc="" clickable="false" focused="false" enabled="true" bounds="[0,0][1080,2400]">
+    <node index="0" text="Statica Phone OK" resource-id="" class="android.widget.TextView" package="com.example" content-desc="" clickable="false" focused="false" enabled="true" bounds="[48,96][1032,194]" />
+    <node index="1" text="TAP ME" resource-id="com.example:id/button" class="android.widget.Button" package="com.example" content-desc="tap counter" clickable="true" focused="false" enabled="true" scrollable="false" bounds="[48,271][1032,397]" />
   </node>
 </hierarchy>"#;
 
@@ -203,9 +257,29 @@ mod tests {
         assert_eq!(nodes.len(), 3);
         let title = nodes.iter().find(|n| n.text == "Statica Phone OK").unwrap();
         assert_eq!(title.bounds, (48, 96, 1032, 194));
+        assert!(title.enabled);
         let button = nodes.iter().find(|n| n.text == "TAP ME").unwrap();
         assert!(button.clickable);
         assert_eq!(button.center(), (540, 334));
+    }
+
+    #[test]
+    fn preserves_hierarchy_depth() {
+        let nodes = parse(XML);
+        assert_eq!(nodes[0].depth, 0);
+        assert_eq!(nodes[1].depth, 1);
+        assert_eq!(nodes[2].depth, 1);
+    }
+
+    #[test]
+    fn parses_extended_attributes() {
+        let xml = r#"<node text="row" class="android.widget.ListView" scrollable="true" checkable="true" checked="true" selected="true" enabled="false" password="true" bounds="[0,0][10,10]"/>"#;
+        let n = &parse(xml)[0];
+        assert!(n.scrollable && n.checkable && n.checked && n.selected && n.password);
+        assert!(!n.enabled);
+        let rendered = render(&parse(xml));
+        assert!(rendered.contains("scrollable"));
+        assert!(rendered.contains("disabled"));
     }
 
     #[test]

@@ -13,18 +13,28 @@ the original bash implementation (fallback, and a readable reference for the raw
 
 | Command | Purpose |
 | --- | --- |
-| `statica up` | Boot or reuse a headless device, print its adb serial |
-| `statica status` / `doctor` | Devices and versions / host readiness |
+| `statica up` | Boot or reuse a headless device; `--image`, `--device`, `--gpu`, `--audio`, `--camera-*`, `--storage`, `--writable-system` |
+| `statica connect HOST[:PORT]` | Attach a physical arm64 phone or Redroid/Waydroid container; use its serial with `--serial` |
+| `statica status` / `doctor` | Devices and versions / host readiness, arch-vs-ABI warnings |
 | `statica preflight app.apk` | minSdk, targetSdk, ABI and launcher checks before install |
-| `statica install app.apk` | Install APKs or a directory of split APKs |
+| `statica install app.apk` | APKs, split dirs, `.apks`/`.xapk` bundles, `.obb`, and `.mcpack`/`.mcworld`/`.mcaddon` |
 | `statica launch <package>` | Start the launcher activity and wait for it to be resumed |
+| `statica intent -a ACTION [-d URI] [-n PKG/ACT] [--es K V]` | Deep links, file/MIME intents, typed extras |
+| `statica grant/revoke` / `appops` / `accessibility` / `whitelist` | Runtime permissions, app-ops (overlay, all-files), accessibility services, Doze |
 | `statica shot out.png` | Screenshot from the framebuffer |
 | `statica display` | Framebuffer size and whether it is actually rendering |
-| `statica ui` / `tap-text` / `wait-text` | Accessibility tree, tap by label, wait for text |
-| `statica tap/swipe/text/key` | Drive the app by coordinates and keys |
-| `statica logs [--crash] [--pkg P]` | logcat, or only crash blocks for a package |
+| `statica ui` / `tap-text` / `wait-text` | Nested accessibility tree (all attributes), tap by label, wait for text |
+| `statica tap/swipe/text/key` / `gesture` | Coordinates, keys, long-press/double-tap/drag/scroll; `sendevent` replays multi-touch |
+| `statica logs [--crash] [--pkg P] [--follow] [--level E] [--tag T] [--since T]` | logcat snapshots or a live filtered stream |
+| `statica shell -t` / `run-bin F` | Interactive PTY / execute a pushed native binary |
+| `statica instrument COMPONENT` | `am instrument -w` for JUnit/Espresso/UIAutomator suites |
+| `statica caps` / `profile <pkg>` | GLES/Vulkan/ABI/display / meminfo + gfxinfo |
+| `statica forward` / `reverse` | adb port forwarding for dev servers, MCP bridges, bundlers |
+| `statica sensor` / `sms` / `call` / `airplane` / `battery` / `rotate` | Sensors, fingerprint, telephony, system state |
+| `statica setting get\|put\|delete <ns> KEY [V]` | Dark mode, locale, font scale, animation speed |
+| `statica notifications` / `windows` / `clipboard` | Notification shade, window/surface focus, clipboard |
 | `statica health` / `record` / `geo` / `net` | Battery, memory, disk / screen recording / GPS / network shaping |
-| `statica smoke --apk F --pkg P` | Full gate: install → launch → screenshot → UI → logcat |
+| `statica smoke --apk F [--apk F2] [--split-dir D]` | Full gate: install → launch → screenshot → UI → logcat |
 | `statica down [--all]` | Stop the device(s) |
 
 `smoke` exits non-zero when install or launch fails, the process dies, a `FATAL EXCEPTION`/`ANR`
@@ -71,7 +81,7 @@ $S/statica launch com.example.app
 $S/statica shot out.png
 $S/statica logs --pkg com.example.app
 $S/statica ui --timeout 30
-$S/statica game res low          # 720p — the single biggest TCG win
+$S/statica game res low          # 720 px short side, native aspect — biggest TCG win
 $S/statica down
 ```
 
@@ -181,7 +191,10 @@ The static marketing site (`web/site/`) is published to
 
 ## Limitations
 
-- No Play Store login, no real telephony/SMS/camera/NFC.
+- No Play Store login. Telephony/SMS, sensors, fingerprint, and battery state are emulated;
+  there is no real radio, NFC, or camera capture (a host webcam can back `--camera-back`).
+- arm64 guests cannot boot under the SDK emulator on an x86_64 host. `up --abi arm64-v8a`
+  fails fast; use `statica connect` to a physical phone or an arm64 Redroid/Waydroid container.
 - No snapshot quick-boot on non-ext4 storage; no `/dev/kvm`, so boot stays in the minutes.
 - GPU results are SwiftShader; not representative for games or benchmarks.
 - Changing display resolution (`game res`, console RES) restarts the guest UI and occasionally
@@ -198,7 +211,7 @@ SKILL.md                        # agent-facing instructions and workflow
 Cargo.toml, src/                # Rust CLI (statica)
 scripts/bootstrap.sh            # idempotent SDK install + CLI build
 scripts/statica                 # CLI wrapper, builds on first use
-scripts/phone.sh                # bash implementation of the same lifecycle
+scripts/phone.sh                # original bash lifecycle (subset; no bundles/intent/sensors)
 tests/make-fixtures.sh          # builds hello.apk and crash.apk for a device self-test
 references/android-emulator.md  # flags, AVD tuning, adb recipes
 references/troubleshooting.md   # failure modes and fixes
