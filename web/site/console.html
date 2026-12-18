@@ -282,7 +282,6 @@ async function init() {
     setTimeout(() => {
       if (img.dataset.live) {
         img.dataset.live = "";
-        img.src = `/api/devices/${DEV}/shot?t=${Date.now()}`;
         $msg(`stream slow on <span class="ok">${DEV}</span> — using still frames`);
       }
     }, 45000);
