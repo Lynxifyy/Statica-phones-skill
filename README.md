@@ -15,6 +15,7 @@ the original bash implementation (fallback, and a readable reference for the raw
 | --- | --- |
 | `statica up` | Boot or reuse a headless device; `--image`, `--device`, `--gpu`, `--audio`, `--camera-*`, `--storage`, `--writable-system` |
 | `statica connect HOST[:PORT]` | Attach a physical arm64 phone or Redroid/Waydroid container; use its serial with `--serial` |
+| `statica redroid up\|down\|status` | Run an arm64 Redroid container when Docker is available |
 | `statica status` / `doctor` | Devices and versions / host readiness, arch-vs-ABI warnings |
 | `statica preflight app.apk` | minSdk, targetSdk, ABI and launcher checks before install |
 | `statica install app.apk` | APKs, split dirs, `.apks`/`.xapk` bundles, `.obb`, and `.mcpack`/`.mcworld`/`.mcaddon` |
@@ -24,11 +25,14 @@ the original bash implementation (fallback, and a readable reference for the raw
 | `statica shot out.png` | Screenshot from the framebuffer |
 | `statica display` | Framebuffer size and whether it is actually rendering |
 | `statica ui` / `tap-text` / `wait-text` | Nested accessibility tree (all attributes), tap by label, wait for text |
-| `statica tap/swipe/text/key` / `gesture` | Coordinates, keys, long-press/double-tap/drag/scroll; `sendevent` replays multi-touch |
+| `statica tap/swipe/text/key` / `gesture` | Coordinates, keys, long-press/double-tap/drag/scroll/pinch; `sendevent` replays raw multi-touch |
 | `statica logs [--crash] [--pkg P] [--follow] [--level E] [--tag T] [--since T]` | logcat snapshots or a live filtered stream |
 | `statica shell -t` / `run-bin F` | Interactive PTY / execute a pushed native binary |
+| `statica inputs` / `trace` | Input devices and multitouch caps / `atrace` capture |
 | `statica instrument COMPONENT` | `am instrument -w` for JUnit/Espresso/UIAutomator suites |
 | `statica caps` / `profile <pkg>` | GLES/Vulkan/ABI/display / meminfo + gfxinfo |
+| `statica scrcpy --install` | Fetch the official Linux x86_64 scrcpy, then mirror |
+| `statica simpleperf <pkg>` / `strace <pkg>` | Native CPU profile / syscall trace (guest binaries required) |
 | `statica forward` / `reverse` | adb port forwarding for dev servers, MCP bridges, bundlers |
 | `statica sensor` / `sms` / `call` / `airplane` / `battery` / `rotate` | Sensors, fingerprint, telephony, system state |
 | `statica setting get\|put\|delete <ns> KEY [V]` | Dark mode, locale, font scale, animation speed |
@@ -120,7 +124,7 @@ silently.
   `hide_error_dialogs=1`, closes system dialogs, checks the framebuffer is not uniform, and
   `launch` taps "Wait" if a "System UI isn't responding" dialog holds focus.
 - State (pids, logs) lives in `$STATICA_STATE` (default `$HOME/.statica/run`).
-- Quick-boot snapshots are opt-in (`up --snapshot`) and unsupported on overlayfs: the emulator logs
+- Quick-boot snapshots are opt-in (`up --snapshot`); overlayfs/aufs is detected and skipped: the emulator logs
   `Length mismatch ... device 'ram'` and cold boots.
 
 ## Web control plane + showcase site
@@ -191,11 +195,12 @@ The static marketing site (`web/site/`) is published to
 
 ## Limitations
 
+- `redroid up` needs Docker, binderfs, and (for arm64 on x86_64) binfmt/qemu.
 - No Play Store login. Telephony/SMS, sensors, fingerprint, and battery state are emulated;
   there is no real radio, NFC, or camera capture (a host webcam can back `--camera-back`).
 - arm64 guests cannot boot under the SDK emulator on an x86_64 host. `up --abi arm64-v8a`
-  fails fast; use `statica connect` to a physical phone or an arm64 Redroid/Waydroid container.
-- No snapshot quick-boot on non-ext4 storage; no `/dev/kvm`, so boot stays in the minutes.
+  fails fast; use `statica connect` to a physical phone or `statica redroid up` (Docker + binfmt).
+- Quick-boot is skipped automatically on overlayfs/aufs; no `/dev/kvm`, so boot stays in the minutes.
 - GPU results are SwiftShader; not representative for games or benchmarks.
 - Changing display resolution (`game res`, console RES) restarts the guest UI and occasionally
   trips the emulated Bluetooth stack into a native crash loop (SIGABRT in `bt_stack_manage`) that

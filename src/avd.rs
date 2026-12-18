@@ -27,6 +27,9 @@ pub const IMAGE_PRESETS: &[&str] = &[
 
 /// GPU backends the emulator accepts. `swiftshader_indirect` is the only one
 /// that reliably renders on a host without a GPU; `host` needs a real driver.
+pub const CAMERA_MODES: &[&str] = &["none", "emulated", "webcam0", "virtualscene"];
+pub const ABIS: &[&str] = &["x86_64", "x86", "arm64-v8a", "armeabi-v7a"];
+
 pub const GPU_MODES: &[&str] = &[
     "swiftshader_indirect",
     "angle_indirect",
@@ -382,4 +385,17 @@ pub fn stop(port: u16) -> bool {
         return true;
     }
     stopped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_valid_options() {
+        assert!(ABIS.contains(&DEFAULT_ABI));
+        assert!(GPU_MODES.contains(&DEFAULT_GPU));
+        assert!(CAMERA_MODES.contains(&"none"));
+        assert!(IMAGE_PRESETS.contains(&DEFAULT_IMAGE));
+    }
 }

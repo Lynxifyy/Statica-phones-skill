@@ -60,6 +60,48 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
     g.storage_mb = o.storage_mb;
     g.writable_system = o.writable_system;
 
+    if !avd::GPU_MODES.contains(&g.gpu.as_str()) {
+        return Err(format!(
+            "unknown --gpu {:?}; choose one of {}",
+            g.gpu,
+            avd::GPU_MODES.join(", ")
+        ));
+    }
+    if !avd::CAMERA_MODES.contains(&g.camera_back.as_str()) {
+        return Err(format!(
+            "unknown --camera-back {:?}; choose one of {}",
+            g.camera_back,
+            avd::CAMERA_MODES.join(", ")
+        ));
+    }
+    if !avd::CAMERA_MODES.contains(&g.camera_front.as_str()) {
+        return Err(format!(
+            "unknown --camera-front {:?}; choose one of {}",
+            g.camera_front,
+            avd::CAMERA_MODES.join(", ")
+        ));
+    }
+    if !avd::ABIS.contains(&g.abi.as_str()) {
+        return Err(format!(
+            "unknown --abi {:?}; choose one of {}",
+            g.abi,
+            avd::ABIS.join(", ")
+        ));
+    }
+    if !avd::IMAGE_PRESETS.contains(&g.image.as_str()) {
+        log(&format!(
+            "warning: --image {:?} is not a known preset ({})",
+            g.image,
+            avd::IMAGE_PRESETS.join(", ")
+        ));
+    }
+    if o.storage_mb == Some(0) {
+        return Err("--storage must be greater than zero".into());
+    }
+    if o.memory == 0 || o.cores == 0 {
+        return Err("--memory and --cores must be greater than zero".into());
+    }
+
     // The bundled QEMU2 refuses arm guests on an x86_64 host. Catch it here
     // instead of leaving a dead emulator process and a cryptic log line.
     let guest_arm = g.abi.starts_with("arm");
@@ -86,9 +128,14 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
     }
     avd::ensure_avd(&g)?;
     adb::warm_server();
-    let snapshot_ready = o.snapshot && g.snapshot_dir().is_dir();
-    if snapshot_ready {
+    let snapshots_ok = util::snapshots_supported();
+    let snapshot_ready = o.snapshot && snapshots_ok && g.snapshot_dir().is_dir();
+    if o.snapshot && !snapshots_ok {
+        log("overlayfs/aufs: quick-boot snapshots are unsupported here; cold booting");
+    } else if snapshot_ready {
         log("loading quickboot snapshot");
+    } else if o.snapshot {
+        log("no saved snapshot yet; cold booting and saving one");
     }
     let started = Instant::now();
     avd::launch(
@@ -101,7 +148,7 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
     let adb = Adb::new(&g.serial())?;
     let secs = avd::wait_boot(&adb, Duration::from_secs(o.timeout), Some(g.port))?;
     avd::configure(&adb);
-    if o.snapshot {
+    if o.snapshot && snapshots_ok {
         if avd::save_snapshot(&adb).is_ok() {
             log("quickboot snapshot saved");
         }
@@ -2883,11 +2930,8 @@ pub fn gesture(ctx: &Ctx, args: &[String]) -> Result<(), String> {
             ctx.emit(&format!("scrolled {dir}"), &format!("{{\"scroll\":{}}}", jstr(dir)));
         }
         "pinch" => {
-            return Err(
-                "pinch needs simultaneous pointers, which `input` cannot synthesize. \
-                 Record a two-finger sequence with `getevent` and replay it with `statica sendevent FILE`."
-                    .into(),
-            );
+            let (human, json) = pinch(&adb, args)?;
+            ctx.emit(&human, &json);
         }
         other => {
             return Err(format!(
@@ -2917,11 +2961,29 @@ pub fn sendevent(ctx: &Ctx, file: &str) -> Result<(), String> {
 
 // ---------------------------------------------------------------- screen mirroring
 pub fn scrcpy(ctx: &Ctx, args: &[String]) -> Result<(), String> {
-    let bin = util::which("scrcpy").ok_or(
-        "scrcpy not found; install it (https://github.com/Genymobile/scrcpy) or use `statica shot`/`record`",
-    )?;
+    let mut rest = args.to_vec();
+    let want_install = rest.iter().any(|a| a == "--install");
+    rest.retain(|a| a != "--install");
+    let bin = if want_install {
+        let bin = install_scrcpy()?;
+        if rest.is_empty() {
+            ctx.emit(
+                &bin.display().to_string(),
+                &format!("{{\"scrcpy\":{}}}", jstr(&bin.display().to_string())),
+            );
+            return Ok(());
+        }
+        bin
+    } else {
+        scrcpy_bin().ok_or(
+            "scrcpy not found; run `statica scrcpy --install` (Linux x86_64) or install it with your package manager",
+        )?
+    };
     let mut c = Command::new(bin);
-    c.arg("-s").arg(&ctx.serial).args(args);
+    c.arg("-s")
+        .arg(&ctx.serial)
+        .args(&rest)
+        .env("ADB", adb::adb_path());
     let status = c
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -2933,7 +2995,6 @@ pub fn scrcpy(ctx: &Ctx, args: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
-
 
 // ---------------------------------------------------------------- instrumentation / profiling
 pub fn instrument(ctx: &Ctx, component: &str, args: &[String]) -> Result<(), String> {
@@ -3016,6 +3077,484 @@ pub fn profile(ctx: &Ctx, pkg: &str) -> Result<(), String> {
         &format!("{{\"package\":{},\"meminfo\":{},\"gfxinfo\":{}}}", jstr(pkg), jstr(&mem), jstr(&gfx)),
     );
     Ok(())
+}
+
+
+// ---------------------------------------------------------------- multi-touch
+#[derive(Debug, Clone, PartialEq)]
+pub struct TouchDevice {
+    pub path: String,
+    pub name: String,
+    pub max_x: u32,
+    pub max_y: u32,
+    pub has_slot: bool,
+    pub has_btn_touch: bool,
+}
+
+fn max_of(line: &str) -> Option<u32> {
+    let idx = line.find("max ")?;
+    line[idx + 4..]
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Parse `getevent -pl` into the multitouch devices it exposes.
+pub fn parse_touch_devices(text: &str) -> Vec<TouchDevice> {
+    let mut out = Vec::new();
+    let mut cur: Option<TouchDevice> = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("add device") {
+            if let Some(d) = cur.take() {
+                if d.max_x > 0 && d.max_y > 0 {
+                    out.push(d);
+                }
+            }
+            let path = t
+                .split_once(": ")
+                .map(|(_, p)| p.trim().to_string())
+                .unwrap_or_default();
+            cur = Some(TouchDevice {
+                path,
+                name: String::new(),
+                max_x: 0,
+                max_y: 0,
+                has_slot: false,
+                has_btn_touch: false,
+            });
+            continue;
+        }
+        let Some(d) = cur.as_mut() else { continue };
+        if let Some(rest) = t.strip_prefix("name:") {
+            d.name = rest.trim().trim_matches('"').to_string();
+        }
+        if t.contains("ABS_MT_SLOT") {
+            d.has_slot = true;
+        }
+        if t.contains("BTN_TOUCH") {
+            d.has_btn_touch = true;
+        }
+        if t.contains("ABS_MT_POSITION_X") {
+            if let Some(v) = max_of(t) {
+                d.max_x = v;
+            }
+        }
+        if t.contains("ABS_MT_POSITION_Y") {
+            if let Some(v) = max_of(t) {
+                d.max_y = v;
+            }
+        }
+    }
+    if let Some(d) = cur {
+        if d.max_x > 0 && d.max_y > 0 {
+            out.push(d);
+        }
+    }
+    out.sort_by_key(|d| !d.has_slot);
+    out
+}
+
+fn touch_device(adb: &Adb) -> Result<TouchDevice, String> {
+    let out = adb.sh("getevent -pl 2>/dev/null")?;
+    parse_touch_devices(&out)
+        .into_iter()
+        .find(|d| d.has_slot)
+        .or_else(|| parse_touch_devices(&out).into_iter().next())
+        .ok_or_else(|| {
+            "no multitouch input device found; `statica inputs` lists what the guest exposes".to_string()
+        })
+}
+
+/// Protocol-B two-finger script. Coordinates are already in device units.
+pub fn pinch_script(
+    dev: &TouchDevice,
+    cx: u32,
+    cy: u32,
+    start: u32,
+    end: u32,
+    steps: u32,
+    ms: u32,
+) -> String {
+    let mut s = String::new();
+    macro_rules! ev {
+        ($ty:expr, $code:expr, $value:expr) => {
+            s.push_str(&format!(
+                "sendevent {} {} {} {};",
+                dev.path, $ty, $code, $value
+            ))
+        };
+    }
+    let steps = steps.max(1);
+    let delay_us = (ms as u64 * 1000 / steps as u64).max(1000);
+    let left = |spread: u32| cx.saturating_sub(spread) as i64;
+    let right = |spread: u32| (cx as u64 + spread as u64).min(dev.max_x as u64) as i64;
+
+    ev!(3, 47, 0); // ABS_MT_SLOT
+    ev!(3, 57, 1); // ABS_MT_TRACKING_ID
+    ev!(3, 53, left(start)); // ABS_MT_POSITION_X
+    ev!(3, 54, cy as i64);
+    ev!(3, 47, 1);
+    ev!(3, 57, 2);
+    ev!(3, 53, right(start));
+    ev!(3, 54, cy as i64);
+    if dev.has_btn_touch {
+        ev!(1, 330, 1); // BTN_TOUCH
+    }
+    ev!(0, 0, 0); // SYN_REPORT
+
+    for i in 1..=steps {
+        let t = i as f64 / steps as f64;
+        let spread = start as f64 + (end as f64 - start as f64) * t;
+        let spread = spread.max(1.0) as u32;
+        ev!(3, 47, 0);
+        ev!(3, 53, left(spread));
+        ev!(3, 54, cy as i64);
+        ev!(3, 47, 1);
+        ev!(3, 53, right(spread));
+        ev!(3, 54, cy as i64);
+        ev!(0, 0, 0);
+        s.push_str(&format!("usleep {delay_us};"));
+    }
+
+    ev!(3, 47, 0);
+    ev!(3, 57, -1);
+    ev!(3, 47, 1);
+    ev!(3, 57, -1);
+    if dev.has_btn_touch {
+        ev!(1, 330, 0);
+    }
+    ev!(0, 0, 0);
+    s
+}
+
+fn pinch(adb: &Adb, args: &[String]) -> Result<(String, String), String> {
+    let dir = args.get(1).map(|s| s.as_str()).unwrap_or("in");
+    if dir != "in" && dir != "out" {
+        return Err("gesture pinch needs in|out".into());
+    }
+    let dev = touch_device(adb)?;
+    if !adb
+        .sh(&format!("test -w {} && command -v sendevent >/dev/null && echo yes", dev.path))
+        .unwrap_or_default()
+        .contains("yes")
+    {
+        return Err(format!(
+            "{} is not writable or sendevent is missing; pinch needs root (`adb root`) on production devices",
+            dev.path
+        ));
+    }
+    let (w, h) = display_size(adb).unwrap_or((dev.max_x + 1, dev.max_y + 1));
+    let cx = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(w / 2);
+    let cy = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(h / 2);
+    let spread = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(w / 6);
+    let ms = args.get(5).and_then(|v| v.parse().ok()).unwrap_or(400);
+    let sx = |x: u32| ((x as u64 * dev.max_x as u64) / w.max(2) as u64) as u32;
+    let sy = |y: u32| ((y as u64 * dev.max_y as u64) / h.max(2) as u64) as u32;
+    let (cx, cy, spread) = (sx(cx).min(dev.max_x), sy(cy).min(dev.max_y), sx(spread).max(2));
+    let (start, end) = if dir == "in" {
+        (spread, (spread / 4).max(1))
+    } else {
+        ((spread / 4).max(1), spread)
+    };
+    let script = pinch_script(&dev, cx, cy, start, end, 12, ms);
+    adb.sh(&script)?;
+    Ok((
+        format!("pinched {dir} at {cx},{cy} on {} (spread {start}->{end})", dev.path),
+        format!(
+            "{{\"pinch\":{},\"device\":{},\"center\":[{cx},{cy}],\"from\":{start},\"to\":{end}}}",
+            jstr(dir),
+            jstr(&dev.path)
+        ),
+    ))
+}
+
+// ---------------------------------------------------------------- input devices
+pub fn inputs(ctx: &Ctx) -> Result<(), String> {
+    let adb = ctx.adb()?;
+    let out = adb.sh("getevent -pl 2>/dev/null")?;
+    let kept: Vec<&str> = out
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            t.starts_with("add device")
+                || t.starts_with("name:")
+                || t.contains("ABS_MT_POSITION")
+                || t.contains("ABS_X")
+                || t.contains("ABS_Y")
+                || t.contains("BTN_")
+                || t.contains("KEY (")
+                || t.contains("ABS (")
+        })
+        .collect();
+    let human = kept.join("\n");
+    ctx.emit(&human, &format!("{{\"inputs\":{}}}", jstr(&human)));
+    Ok(())
+}
+
+// ---------------------------------------------------------------- native profilers
+pub fn simpleperf(ctx: &Ctx, args: &[String]) -> Result<(), String> {
+    let adb = ctx.adb()?;
+    let pkg = args.first().ok_or("simpleperf needs a package")?;
+    let seconds = args
+        .iter()
+        .position(|a| a == "--seconds")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(10);
+    if !adb
+        .sh("test -x /data/local/tmp/simpleperf && echo yes")
+        .unwrap_or_default()
+        .contains("yes")
+    {
+        return Err("simpleperf not found at /data/local/tmp/simpleperf; push the NDK binary and chmod +x it".into());
+    }
+    let pid = adb
+        .pid_of(pkg)
+        .ok_or_else(|| format!("{pkg} is not running; launch it first"))?;
+    let out = adb.sh(&format!(
+        "cd /data/local/tmp && ./simpleperf record -p {pid} --duration {seconds} -o perf.data && ./simpleperf report -i perf.data"
+    ))?;
+    ctx.emit(
+        &out,
+        &format!("{{\"package\":{},\"pid\":{},\"seconds\":{},\"report\":{}}}", jstr(pkg), jstr(&pid), seconds, jstr(&out)),
+    );
+    Ok(())
+}
+
+pub fn strace(ctx: &Ctx, args: &[String]) -> Result<(), String> {
+    let adb = ctx.adb()?;
+    let pkg = args.first().ok_or("strace needs a package")?;
+    let seconds = args
+        .iter()
+        .position(|a| a == "--seconds")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(5);
+    if !adb
+        .sh("command -v strace >/dev/null && echo yes")
+        .unwrap_or_default()
+        .contains("yes")
+    {
+        return Err("strace is not installed on the guest; push a static strace binary first".into());
+    }
+    let pid = adb
+        .pid_of(pkg)
+        .ok_or_else(|| format!("{pkg} is not running; launch it first"))?;
+    let out = adb.sh(&format!(
+        "timeout {seconds} strace -f -tt -T -p {pid} 2>&1"
+    ))?;
+    ctx.emit(
+        &out,
+        &format!("{{\"package\":{},\"pid\":{},\"seconds\":{},\"strace\":{}}}", jstr(pkg), jstr(&pid), seconds, jstr(&out)),
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------- tracing
+pub fn trace(ctx: &Ctx, seconds: u64, categories: &[String]) -> Result<(), String> {
+    let adb = ctx.adb()?;
+    let cats = if categories.is_empty() {
+        "gfx view wm am".to_string()
+    } else {
+        categories.join(" ")
+    };
+    adb.sh(&format!("atrace --async_start {cats}"))?;
+    std::thread::sleep(Duration::from_secs(seconds.max(1)));
+    let dump = adb.sh("atrace --async_dump")?;
+    let _ = adb.sh("atrace --async_stop");
+    ctx.emit(&dump, &format!("{{\"seconds\":{},\"categories\":{},\"trace\":{}}}", seconds, jstr(&cats), jstr(&dump)));
+    Ok(())
+}
+
+
+// ---------------------------------------------------------------- scrcpy bootstrap
+fn downloaded_scrcpy() -> Option<PathBuf> {
+    let root = util::home().join(".statica/tools");
+    let rd = fs::read_dir(root).ok()?;
+    let mut found: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path().join("scrcpy"))
+        .filter(|p| p.is_file())
+        .collect();
+    found.sort();
+    found.pop()
+}
+
+fn scrcpy_bin() -> Option<PathBuf> {
+    util::which("scrcpy").or_else(downloaded_scrcpy)
+}
+
+/// Download the official Linux x86_64 scrcpy tarball into ~/.statica/tools.
+fn install_scrcpy() -> Result<PathBuf, String> {
+    if !cfg!(target_os = "linux") || !cfg!(target_arch = "x86_64") {
+        return Err("scrcpy --install supports Linux x86_64; install scrcpy with your package manager".into());
+    }
+    let root = util::home().join(".statica/tools");
+    util::ensure_dir(&root)?;
+    let api = Command::new("curl")
+        .args([
+            "-fsSL",
+            "https://api.github.com/repos/Genymobile/scrcpy/releases/latest",
+        ])
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    if !api.status.success() {
+        return Err(format!(
+            "could not query the scrcpy release: {}",
+            String::from_utf8_lossy(&api.stderr).trim()
+        ));
+    }
+    let body = String::from_utf8_lossy(&api.stdout);
+    let url = body
+        .lines()
+        .flat_map(|l| l.split('"'))
+        .find(|p| {
+            p.starts_with("https://")
+                && p.ends_with(".tar.gz")
+                && p.contains("linux")
+                && p.contains("x86_64")
+        })
+        .ok_or("no Linux x86_64 .tar.gz asset in the latest scrcpy release")?;
+    let tar = root.join("scrcpy-download.tar.gz");
+    let status = Command::new("curl")
+        .args(["-fL", "--retry", "2", "-o"])
+        .arg(&tar)
+        .arg(url)
+        .status()
+        .map_err(|e| format!("curl: {e}"))?;
+    if !status.success() {
+        let _ = fs::remove_file(&tar);
+        return Err(format!("download failed: {url}"));
+    }
+    let status = Command::new("tar")
+        .arg("-xzf")
+        .arg(&tar)
+        .arg("-C")
+        .arg(&root)
+        .status()
+        .map_err(|e| format!("tar: {e}"))?;
+    let _ = fs::remove_file(&tar);
+    if !status.success() {
+        return Err("could not extract the scrcpy tarball".into());
+    }
+    downloaded_scrcpy().ok_or_else(|| "scrcpy extracted but no binary was found".to_string())
+}
+
+// ---------------------------------------------------------------- redroid (arm64)
+fn docker_ready() -> Result<(), String> {
+    if util::which("docker").is_none() {
+        return Err("docker is not installed; install Docker to run an arm64 Redroid container".into());
+    }
+    let out = Command::new("docker")
+        .arg("info")
+        .output()
+        .map_err(|e| format!("docker info: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "docker daemon is not reachable: {}; start it (e.g. `sudo dockerd &`)",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Run an arm64 Redroid container and attach it over adb. This is the arm64
+/// path on an x86_64 host (the SDK emulator cannot execute arm guests).
+pub fn redroid(ctx: &Ctx, args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    let name = "statica-redroid";
+    match sub {
+        "up" => {
+            docker_ready()?;
+            let image = args
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| "redroid/redroid:14.0.0_arm64".to_string());
+            let port = args.get(2).cloned().unwrap_or_else(|| "5555".to_string());
+            let _ = Command::new("docker").args(["rm", "-f", name]).output();
+            let out = Command::new("docker")
+                .args([
+                    "run",
+                    "-d",
+                    "--privileged",
+                    "--name",
+                    name,
+                    "-p",
+                    &format!("{port}:5555"),
+                    &image,
+                    "androidboot.redroid_gpu_mode=guest",
+                ])
+                .output()
+                .map_err(|e| format!("docker run: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "docker run failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            std::thread::sleep(Duration::from_secs(3));
+            let inspect = Command::new("docker")
+                .args(["inspect", "-f", "{{.State.Running}}", name])
+                .output()
+                .map_err(|e| format!("docker inspect: {e}"))?;
+            if !String::from_utf8_lossy(&inspect.stdout).trim().eq("true") {
+                let logs = Command::new("docker")
+                    .args(["logs", "--tail", "30", name])
+                    .output()
+                    .map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "container exited immediately (arm64 needs binfmt/qemu and binderfs):\n{logs}"
+                ));
+            }
+            let target = format!("127.0.0.1:{port}");
+            let mut serial = None;
+            for _ in 0..45 {
+                if let Ok(s) = adb::connect(&target) {
+                    if let Ok(a) = Adb::new(&s) {
+                        if a.alive() {
+                            serial = Some(s);
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            let serial = serial.ok_or_else(|| {
+                format!("container is running but adb never came up; check `docker logs {name}`")
+            })?;
+            ctx.emit(
+                &serial,
+                &format!("{{\"serial\":{},\"redroid\":true,\"image\":{},\"port\":{}}}", jstr(&serial), jstr(&image), jstr(&port)),
+            );
+            Ok(())
+        }
+        "down" => {
+            docker_ready()?;
+            let out = Command::new("docker")
+                .args(["rm", "-f", name])
+                .output()
+                .map_err(|e| format!("docker rm: {e}"))?;
+            ctx.emit(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                "{\"redroid\":\"down\"}",
+            );
+            Ok(())
+        }
+        "status" => {
+            docker_ready()?;
+            let out = Command::new("docker")
+                .args(["ps", "-a", "--filter", &format!("name={name}")])
+                .output()
+                .map_err(|e| format!("docker ps: {e}"))?;
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            ctx.emit(&text, &format!("{{\"redroid\":{}}}", jstr(&text)));
+            Ok(())
+        }
+        other => Err(format!("redroid: unknown {other:?} (up|down|status)")),
+    }
 }
 
 #[cfg(test)]
@@ -3151,6 +3690,37 @@ mod tests {
             cmd,
             "am broadcast -a 'com.example.REFRESH' -p 'com.example' --ez 'state' 'true' --es 'label' 'hello world'"
         );
+    }
+
+    #[test]
+    fn parses_multitouch_devices() {
+        let text = "add device 1: /dev/input/event1\n  name: \"gpio-keys\"\n  events:\n    KEY (0001): KEY_VOLUMEUP\nadd device 2: /dev/input/event2\n  name: \"sec_touchscreen\"\n  events:\n    ABS (0003): ABS_MT_SLOT           : value 0, min 0, max 9, fuzz 0, flat 0, resolution 0\n                ABS_MT_POSITION_X     : value 0, min 0, max 1079, fuzz 0, flat 0, resolution 0\n                ABS_MT_POSITION_Y     : value 0, min 0, max 2399, fuzz 0, flat 0, resolution 0\n    KEY (0001): BTN_TOUCH\n";
+        let devs = parse_touch_devices(text);
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].path, "/dev/input/event2");
+        assert_eq!(devs[0].name, "sec_touchscreen");
+        assert_eq!((devs[0].max_x, devs[0].max_y), (1079, 2399));
+        assert!(devs[0].has_slot);
+        assert!(devs[0].has_btn_touch);
+    }
+
+    #[test]
+    fn pinch_script_has_down_moves_and_release() {
+        let dev = TouchDevice {
+            path: "/dev/input/event2".into(),
+            name: "touch".into(),
+            max_x: 1079,
+            max_y: 2399,
+            has_slot: true,
+            has_btn_touch: true,
+        };
+        let script = pinch_script(&dev, 500, 1000, 200, 50, 2, 100);
+        assert!(script.contains("sendevent /dev/input/event2 3 57 1;"));
+        assert!(script.contains("sendevent /dev/input/event2 3 57 -1;"));
+        assert!(script.contains("sendevent /dev/input/event2 1 330 1;"));
+        assert!(script.contains("sendevent /dev/input/event2 1 330 0;"));
+        assert!(script.contains("usleep 50000;"));
+        assert!(script.matches("sendevent").count() > 20);
     }
 
     #[test]

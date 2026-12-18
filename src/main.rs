@@ -65,6 +65,7 @@ DEVICE
      [--snapshot|--fast] [--wipe]
   setup [--fast]                one-shot bring-up
   connect HOST[:PORT]           attach to a physical phone or Redroid/Waydroid
+  redroid up|down|status [IMAGE] [PORT]   run an arm64 Redroid container
   disconnect [SERIAL]           detach an adb-connect target
   down [--all]                  stop the device(s)
   wait [--timeout S]            block until boot completes
@@ -104,7 +105,7 @@ INPUT
   tap X Y | tap-text TEXT | swipe X1 Y1 X2 Y2 [ms] | text STR | key CODE
   wait-text TEXT [--timeout S]
   gesture long-press X Y [ms] | double-tap X Y | drag X1 Y1 X2 Y2 [ms]
-          scroll up|down|left|right [px]
+          scroll up|down|left|right [px] | pinch in|out [cx cy] [spread] [ms]
   sendevent FILE                replay raw sendevent lines (multi-touch)
 
 TERMINAL
@@ -136,7 +137,11 @@ EVIDENCE
 DEVICE CONTROL
   geo LAT LON | net [proxy HOST:PORT|off|status | delay/speed/status ...]
   pull <remote> <local> | push <local> <remote>
-  scrcpy [args...]              low-latency mirroring when scrcpy is installed
+  scrcpy [--install] [args...]  low-latency mirroring; --install fetches Linux x86_64
+  inputs                        input devices and multitouch capabilities
+  trace [--seconds N] [cats...] atrace capture (gfx/view/wm/am by default)
+  simpleperf <pkg> [--seconds N]  needs /data/local/tmp/simpleperf
+  strace <pkg> [--seconds N]      needs strace on the guest
   "
 }
 
@@ -573,6 +578,17 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             }
             cmd::reverse(ctx, &p[0], &p[1])
         }
+        "inputs" => cmd::inputs(ctx),
+        "simpleperf" => cmd::simpleperf(ctx, &args),
+        "strace" => cmd::strace(ctx, &args),
+        "trace" => {
+            let seconds = take_value(&mut args, "--seconds")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(5);
+            let cats = positional(&args);
+            cmd::trace(ctx, seconds, &cats)
+        }
+        "redroid" => cmd::redroid(ctx, &positional(&args)),
         "instrument" => {
             if args.is_empty() {
                 return Err("instrument needs a runner component (pkg/runner)".into());

@@ -136,3 +136,46 @@ pub fn java_home() -> Option<PathBuf> {
     }
     None
 }
+
+/// Filesystem type for `path`, using the longest matching `/proc/mounts` entry.
+pub fn fs_type(path: &Path) -> Option<String> {
+    let canon = path.canonicalize().ok()?;
+    let mounts = std::fs::read_to_string("/proc/mounts").ok()?;
+    let mut best: Option<(usize, String)> = None;
+    for line in mounts.lines() {
+        let mut it = line.split_whitespace();
+        let _dev = it.next()?;
+        let mp = it.next()?.replace("\\040", " ");
+        let fstype = it.next()?;
+        if canon.starts_with(&mp) && best.as_ref().map_or(true, |(len, _)| mp.len() > *len) {
+            best = Some((mp.len(), fstype.to_string()));
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+/// overlayfs/aufs cannot host the emulator's quick-boot snapshot (`Length
+/// mismatch ... device 'ram'`), so callers must cold-boot instead.
+pub fn snapshot_fs_ok(fstype: &str) -> bool {
+    !matches!(fstype, "overlay" | "overlayfs" | "aufs")
+}
+
+pub fn snapshots_supported() -> bool {
+    fs_type(&state_dir())
+        .map(|t| snapshot_fs_ok(&t))
+        .unwrap_or(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_filesystems_are_not_snapshot_safe() {
+        assert!(!snapshot_fs_ok("overlay"));
+        assert!(!snapshot_fs_ok("overlayfs"));
+        assert!(!snapshot_fs_ok("aufs"));
+        assert!(snapshot_fs_ok("ext4"));
+        assert!(snapshot_fs_ok("tmpfs"));
+    }
+}

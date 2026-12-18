@@ -129,7 +129,7 @@ uniform. It keeps going after a launch failure so the crash evidence still lands
 | `display` | Framebuffer size and liveness |
 | `frames <pkg>` | Frames rendered |
 | `tap X Y` / `tap-text TEXT` / `swipe ...` / `text STR` / `key CODE` | Input |
-| `gesture long-press\|double-tap\|drag\|scroll` / `sendevent FILE` | Richer gestures; raw multi-touch replay |
+| `gesture long-press\|double-tap\|drag\|scroll\|pinch` / `sendevent FILE` | Richer gestures incl. real two-finger pinch; raw replay |
 | `wait-text TEXT [--timeout S]` | Wait for text to appear |
 | `dismiss` | Close "isn't responding" dialogs |
 | `logs [--crash] [--pkg P] [--follow] [--since T] [--level E\|W\|I\|D] [--tag T]... [--engine E] [--clear]` | logcat snapshot or live filtered stream |
@@ -145,7 +145,10 @@ uniform. It keeps going after a launch failure so the crash evidence still lands
 | `setting get\|put\|delete <ns> KEY [VALUE]` | Dark mode, locale, font scale, animations |
 | `notifications` / `windows` / `clipboard get\|set TEXT` | Shade, focus/overlays, clipboard |
 | `pull <remote> <local>` / `push <local> <remote>` | File transfer |
-| `scrcpy [args...]` | Low-latency mirroring if scrcpy is installed |
+| `scrcpy [--install] [args...]` | Low-latency mirroring; `--install` fetches Linux x86_64 |
+| `redroid up\|down\|status [IMAGE] [PORT]` | arm64 Redroid container over Docker/adb |
+| `inputs` / `trace [--seconds N] [cats...]` | Input devices + MT caps / atrace capture |
+| `simpleperf <pkg> [--seconds N]` / `strace <pkg> [--seconds N]` | Native CPU profile / syscall trace |
 | `smoke --apk F [--apk F2] [--split-dir D] [--pkg P] [--out D] [--dwell S] [--launch-timeout S] [--ui-timeout S] [--action CMD]...` | Evidence gate |
 | `bench [--iterations N]` | Latency of adb operations on this host |
 
@@ -167,7 +170,7 @@ The guest is defined by three coordinates passed to `up`:
 - **Guest ABI** (`--abi x86_64` or `arm64-v8a`): must match the APK's native libraries.
   The SDK emulator on an x86_64 host can only execute x86 guests; `up --abi arm64-v8a`
   fails fast with that explanation. For arm64-only apps (Minecraft Bedrock, most modern
-  games) attach a real phone or an arm64 Redroid/Waydroid container instead:
+  games) attach a real phone, run `statica redroid up`, or use another arm64 container:
   `statica connect phone.local:5555`, then `statica --serial phone.local:5555 install app.apk`.
   `doctor` warns about any AVD whose guest ABI this host cannot boot.
 
@@ -204,8 +207,8 @@ claim of one as false for this environment. `statica bench` reproduces these num
   `hw.gpu.mode = swiftshader_indirect` before launching. If an AVD was ever booted with GPU
   disabled, its userdata stays in software mode: boot once with `up --wipe` (or
   `phone.sh up --cold`) to re-initialise it. `statica display` tells you whether the screen renders.
-- **No snapshots.** Quick-boot needs an ext4 backing store; on overlayfs the emulator logs
-  `Length mismatch ... device 'ram'` and cold boots anyway. Snapshots are opt-in (`up --snapshot`)
+- **No snapshots on overlayfs.** Quick-boot needs an ext4 backing store; `up --snapshot` now
+  detects overlayfs/aufs, logs the reason, and cold boots instead of failing. Snapshots are opt-in
   and are not used by default, because a failed load silently costs a full boot plus a save.
 - **System ANRs are normal while the guest is busy.** `up` sets `hide_error_dialogs=1`, closes
   system dialogs, and `launch` taps "Wait" when a "System UI isn't responding" window holds focus.
