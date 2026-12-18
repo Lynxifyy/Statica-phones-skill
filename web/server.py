@@ -14,12 +14,15 @@ Env:  ANDROID_HOME, STATICA_HOME (state dir, default ~/.statica)
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import io
 import json
 import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -28,6 +31,11 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
+
+try:  # optional: JPEG parts make the multipart stream true MJPEG
+    from PIL import Image
+except Exception:  # pragma: no cover - exercised on minimal hosts
+    Image = None
 
 ROOT = Path(__file__).resolve().parent
 SITE = ROOT / "site"
@@ -345,12 +353,107 @@ def logcat_stream(did: str):
 
 
 # ---------------------------------------------------------------- screencap streaming
+_SCREEN_LOCK = threading.Lock()
+_SCREEN_CACHE = {}
+
+
 def screencap_png(d) -> Optional[bytes]:
-    p = subprocess.run([str(ADB), "-s", serial_of(d), "exec-out", "screencap", "-p"],
-                       capture_output=True, timeout=60)
+    # One capture at a time: parallel screencaps starve a TCG guest and make
+    # every caller slower than sharing the newest frame.
+    with _SCREEN_LOCK:
+        try:
+            p = subprocess.run([str(ADB), "-s", serial_of(d), "exec-out", "screencap", "-p"],
+                               capture_output=True, timeout=90)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
     if p.returncode != 0 or len(p.stdout) < 1000:
         return None
     return p.stdout
+
+
+def screencap_jpeg(d) -> Optional[bytes]:
+    """Raw screencap -> JPEG. Raw avoids the guest PNG compressor, which is the
+    slowest part of a TCG frame; Pillow is optional and this falls back to PNG."""
+    if Image is None:
+        return None
+    key = serial_of(d)
+    now = time.time()
+    with _SCREEN_LOCK:
+        hit = _SCREEN_CACHE.get(key)
+        if hit and now - hit[0] < 1.5:
+            return hit[1]
+        try:
+            p = subprocess.run([str(ADB), "-s", key, "exec-out", "screencap"],
+                               capture_output=True, timeout=90)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        if p.returncode != 0 or len(p.stdout) < 13:
+            return None
+        try:
+            w, h, fmt = struct.unpack("<III", p.stdout[:12])
+            if fmt != 1 or not (0 < w <= 4096 and 0 < h <= 4096) or len(p.stdout) < 12 + w * h * 4:
+                return None
+            im = Image.frombytes("RGBA", (w, h), p.stdout[12:12 + w * h * 4]).convert("RGB")
+            out = io.BytesIO()
+            im.save(out, format="JPEG", quality=int(os.environ.get("STATICA_MJPEG_QUALITY", "70")))
+            jpeg = out.getvalue()
+            _SCREEN_CACHE[key] = (now, jpeg)
+            return jpeg
+        except Exception:
+            return None
+
+
+def png_to_jpeg(png: bytes) -> Optional[bytes]:
+    """Convert one screencap frame to JPEG when Pillow is installed.
+
+    The control plane stays stdlib-only: without Pillow the multipart stream
+    keeps serving PNG parts, which browsers still display.
+    """
+    if Image is None:
+        return None
+    try:
+        with Image.open(io.BytesIO(png)) as im:
+            rgb = im.convert("RGB")
+            out = io.BytesIO()
+            rgb.save(out, format="JPEG", quality=int(os.environ.get("STATICA_MJPEG_QUALITY", "70")))
+            return out.getvalue()
+    except Exception:
+        return None
+
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def ws_accept(key: str) -> str:
+    return base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+
+
+def ws_frame(payload: bytes, opcode: int = 2) -> bytes:
+    n = len(payload)
+    head = bytes([0x80 | opcode])
+    if n < 126:
+        return head + bytes([n]) + payload
+    if n < 65536:
+        return head + bytes([126]) + struct.pack("!H", n) + payload
+    return head + bytes([127]) + struct.pack("!Q", n) + payload
+
+
+def ws_read(rfile):
+    h = rfile.read(2)
+    if len(h) < 2:
+        return None, b""
+    opcode = h[0] & 0x0F
+    masked = h[1] & 0x80
+    n = h[1] & 0x7F
+    if n == 126:
+        n = struct.unpack("!H", rfile.read(2))[0]
+    elif n == 127:
+        n = struct.unpack("!Q", rfile.read(8))[0]
+    mask = rfile.read(4) if masked else b""
+    payload = rfile.read(n) if n else b""
+    if masked and len(mask) == 4:
+        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    return opcode, payload
 
 
 def tap_input(d, x: int, y: int) -> None:
@@ -375,12 +478,34 @@ def record_clip(d, seconds: int) -> Optional[bytes]:
     return r.stdout
 
 
+def physical_size(d):
+    rc, out = adb(d, "shell", "wm", "size")
+    if rc == 0:
+        m = re.search(r"Physical size:\s*(\d+)x(\d+)", out)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    return 1080, 2400
+
+
+def physical_density(d):
+    rc, out = adb(d, "shell", "wm", "density")
+    if rc == 0:
+        m = re.search(r"Physical density:\s*(\d+)", out)
+        if m:
+            return int(m.group(1))
+    return 420
+
+
 def perf_preset(d, res: Optional[str], fps: Optional[str]) -> None:
     """wm size/density + refresh-rate caps — mirrors `statica game res/fps`."""
     serial = serial_of(d)
     cmds = []
     if res == "low":
-        cmds += [["shell", "wm", "size", "720x1600"], ["shell", "wm", "density", "240"]]
+        w, h = physical_size(d)
+        dens = physical_density(d)
+        # Keep the device's aspect ratio: a tablet must not become a phone.
+        cmds += [["shell", "wm", "size", f"{max(320, w * 2 // 3)}x{max(320, h * 2 // 3)}"],
+                 ["shell", "wm", "density", str(max(120, dens * 2 // 3))]]
     elif res == "high":
         cmds += [["shell", "wm", "size", "reset"], ["shell", "wm", "density", "reset"]]
     if fps and fps != "none":
@@ -491,11 +616,17 @@ class Handler(BaseHTTPRequestHandler):
                     d = device(did)
                     if not d:
                         self._send(404, "no such device"); return
-                    png = screencap_png(d)
-                    if png is None:
+                    # JPEG from the raw framebuffer is far cheaper than the
+                    # guest's PNG compressor on a TCG host.
+                    img = screencap_jpeg(d)
+                    ctype = "image/jpeg"
+                    if img is None:
+                        img = screencap_png(d)
+                        ctype = "image/png"
+                    if img is None:
                         self._send(503, "no frame yet")
                     else:
-                        self._send(200, png, "image/png", {"Cache-Control": "no-store"})
+                        self._send(200, img, ctype, {"Cache-Control": "no-store"})
                     return
             if len(parts) >= 5 and parts[2] == "devices":
                 did, what = parts[3], parts[4]
@@ -504,6 +635,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"error": "no such device"}, 404); return
                 if what == "stream.mjpg":
                     self._mjpg(d)
+                elif what == "pty":
+                    self._pty(d, q)
                 elif what == "logcat.lines":
                     self._json({"lines": logcat_tail(d, int(q.get("lines", ["200"])[0]))})
                 else:
@@ -532,7 +665,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(deactivate(did))
         elif what == "wipe":
             d["wipe"] = True
-            devices = load_devices(); devices[did] = dev; save_devices(devices)
+            devices = load_devices(); devices[did] = d; save_devices(devices)
             self._json({"ok": True, "note": "will wipe data on next activation"})
         elif what == "create":
             typ = q.get("type", ["phone"])[0]
@@ -620,6 +753,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _mjpg(self, d):
         log(f"mjpg start for {d.get('id')}")
+        _SCREEN_CACHE.pop(serial_of(d), None)
         self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=stframe")
@@ -631,18 +765,113 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
         while is_running(d):
-            png = screencap_png(d)
-            if png:
+            jpeg = screencap_jpeg(d)
+            png = None if jpeg else screencap_png(d)
+            body = jpeg or png
+            if body:
+                ctype = b"image/jpeg" if jpeg else b"image/png"
                 try:
-                    self.wfile.write(b"--stframe\r\nContent-Type: image/png\r\nContent-Length: " +
-                                     str(len(png)).encode() + b"\r\n\r\n")
-                    self.wfile.write(png)
+                    self.wfile.write(b"--stframe\r\nContent-Type: " + ctype +
+                                     b"\r\n\r\n")
+                    self.wfile.write(body)
                     self.wfile.write(b"\r\n")
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     break
             else:
                 time.sleep(2)
+
+    def _pty(self, d, q):
+        """Bridge a real adb PTY to one browser WebSocket.
+
+        The shell process stays alive for the whole connection, so cwd, env,
+        jobs and full-screen curses programs behave like a local terminal.
+        """
+        if self.headers.get("Upgrade", "").lower() != "websocket":
+            self._send(426, "websocket upgrade required", "text/plain")
+            return
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        if not key:
+            self._send(400, "missing Sec-WebSocket-Key", "text/plain")
+            return
+        self.close_connection = True
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", ws_accept(key))
+        self.end_headers()
+        try:
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+        try:
+            cols = max(20, min(400, int(q.get("cols", ["100"])[0])))
+            rows = max(10, min(200, int(q.get("rows", ["30"])[0])))
+        except ValueError:
+            cols, rows = 100, 30
+        env = dict(os.environ)
+        env.update({"TERM": "xterm-256color", "COLUMNS": str(cols), "LINES": str(rows)})
+        try:
+            proc = subprocess.Popen(
+                [str(ADB), "-s", serial_of(d), "shell", "-t", "-t"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                bufsize=0, env=env,
+            )
+        except Exception as exc:
+            try:
+                self.wfile.write(ws_frame(f"cannot start adb shell: {exc}\r\n".encode(), 1))
+                self.wfile.write(ws_frame(b"", 8))
+            except OSError:
+                pass
+            return
+        lock = threading.Lock()
+        def send(payload: bytes, opcode: int = 2) -> bool:
+            with lock:
+                try:
+                    self.wfile.write(ws_frame(payload, opcode))
+                    self.wfile.flush()
+                    return True
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return False
+        def pump():
+            try:
+                while True:
+                    chunk = proc.stdout.read(4096)
+                    if not chunk:
+                        break
+                    if not send(chunk, 2):
+                        break
+            finally:
+                send(b"", 8)
+        threading.Thread(target=pump, daemon=True).start()
+        try:
+            proc.stdin.write(f"stty cols {cols} rows {rows} 2>/dev/null\n".encode())
+            proc.stdin.flush()
+        except OSError:
+            pass
+        try:
+            while True:
+                opcode, payload = ws_read(self.rfile)
+                if opcode is None or opcode == 8:
+                    break
+                if opcode == 9:
+                    send(payload, 10)
+                    continue
+                if opcode in (1, 2):
+                    try:
+                        proc.stdin.write(payload)
+                        proc.stdin.flush()
+                    except OSError:
+                        break
+        finally:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
 
 

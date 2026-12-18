@@ -87,7 +87,7 @@ ensure_avd() {
   local device=pixel_6
   "$AVDMANAGER" list device 2>/dev/null | grep -q 'id: .*pixel_6' || device=pixel
   echo no | "$AVDMANAGER" create avd -n "$name" -k "$pkg" -d "$device" --force >/dev/null
-  local cfg="$HOME/.android/avd/$name.avd/config.ini"
+  local cfg="${STATICA_AVD_HOME:-$HOME/.android/avd}/$name.avd/config.ini"
   {
     echo 'hw.keyboard=yes'
     echo "hw.ramSize=$MEMORY"

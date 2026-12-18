@@ -39,7 +39,7 @@
     <div>
       <div id="screen">
         <img id="stream" data-live="1" alt="streaming…" src="">
-        <div style="position:absolute;top:8px;right:8px;z-index:6;background:rgba(0,8,14,.7);border:1px solid var(--green);color:var(--green);font-size:10px;padding:2px 8px;pointer-events:none">LIVE · MJPEG</div>
+        <div style="position:absolute;top:8px;right:8px;z-index:6;background:rgba(0,8,14,.7);border:1px solid var(--green);color:var(--green);font-size:10px;padding:2px 8px;pointer-events:none">LIVE · MJPEG / stills</div>
         <div id="logOverlay" class="min"><div class="bar" style="pointer-events:auto;cursor:pointer" id="overlayBar">
           <b style="color:var(--green);font-size:11px">LOGCAT ▾</b><span style="color:var(--dim)">livelog</span>
         </div><div id="overlayBody"></div></div>
@@ -85,10 +85,10 @@
       </form>
 
       <div class="log-panel">
-        <div class="bar"><b style="color:var(--green);letter-spacing:1px">TERMINAL</b><span style="color:var(--dim);font-size:11px">adb shell</span></div>
-        <div id="termView" style="height:150px;overflow:auto;background:#05080f;padding:8px 10px;font-family:var(--mono);font-size:12px;white-space:pre-wrap"></div>
+        <div class="bar"><b style="color:var(--green);letter-spacing:1px">TERMINAL</b><span id="ptyStatus" style="color:var(--dim);font-size:11px">pty offline</span><button class="btn ghost" id="termClear" style="padding:2px 7px;font-size:10px;margin-left:auto">CLR</button></div>
+        <div id="termView" style="height:220px;overflow:auto;background:#05080f;padding:8px 10px;font-family:var(--mono);font-size:12px;white-space:pre-wrap"></div>
         <form class="row" id="termForm" style="margin:0">
-          <input id="termCmd" placeholder="command, e.g. pm list packages -3" autocomplete="off" spellcheck="false">
+          <input id="termCmd" placeholder="type into the live PTY…" autocomplete="off" spellcheck="false">
           <button class="btn ghost" type="submit" style="padding:8px 12px">RUN</button>
         </form>
       </div>
@@ -131,6 +131,8 @@
 const params = new URLSearchParams(location.search);
 let DEV = params.get("d") || "phone";
 let logBuf = [];
+let termWS = null;
+let termReconnect = null;
 
 const $msg = (s) => { $("#msg").innerHTML = `<span class="p">$</span> ${s}`; };
 
@@ -188,6 +190,63 @@ function enterSetup(devs) {
   $msg("no device is streaming — activate one above and OpenHands keeps it alive");
 }
 
+function termAppend(text) {
+  const view = $("#termView");
+  const clean = String(text)
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n");
+  view.textContent += clean;
+  if (view.textContent.length > 200000) view.textContent = view.textContent.slice(-150000);
+  view.scrollTop = view.scrollHeight;
+}
+
+function termSend(s) {
+  if (termWS && termWS.readyState === WebSocket.OPEN) termWS.send(s);
+}
+
+function connectPty() {
+  if (termReconnect) { clearTimeout(termReconnect); termReconnect = null; }
+  if (termWS) { try { termWS.close(); } catch (e) {} }
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const cols = Math.max(40, Math.min(300, Math.floor($("#termView").clientWidth / 7)));
+  const ws = new WebSocket(`${proto}//${location.host}/api/devices/${encodeURIComponent(DEV)}/pty?cols=${cols}&rows=30`);
+  ws.binaryType = "arraybuffer";
+  termWS = ws;
+  $("#ptyStatus").textContent = "pty connecting…";
+  ws.onopen = () => { $("#ptyStatus").textContent = "pty live"; };
+  ws.onmessage = async (ev) => {
+    if (typeof ev.data === "string") termAppend(ev.data);
+    else termAppend(new TextDecoder().decode(new Uint8Array(ev.data)));
+  };
+  ws.onclose = () => {
+    $("#ptyStatus").textContent = "pty offline";
+    if (termWS === ws) termWS = null;
+    termReconnect = setTimeout(connectPty, 4000);
+  };
+  ws.onerror = () => { $("#ptyStatus").textContent = "pty error"; };
+}
+
+$("#termClear").addEventListener("click", () => { $("#termView").textContent = ""; });
+
+$("#termCmd").addEventListener("keydown", (e) => {
+  if (!termWS || termWS.readyState !== WebSocket.OPEN) return;
+  const k = e.key;
+  if (e.ctrlKey && k.length === 1) {
+    termSend(String.fromCharCode(k.toUpperCase().charCodeAt(0) - 64));
+    e.preventDefault(); return;
+  }
+  if (k === "Enter") { termSend("\r"); e.preventDefault(); }
+  else if (k === "Backspace") { termSend("\x7f"); e.preventDefault(); }
+  else if (k === "Tab") { termSend("\t"); e.preventDefault(); }
+  else if (k === "Escape") { termSend("\x1b"); e.preventDefault(); }
+  else if (k === "ArrowUp") { termSend("\x1b[A"); e.preventDefault(); }
+  else if (k === "ArrowDown") { termSend("\x1b[B"); e.preventDefault(); }
+  else if (k === "ArrowRight") { termSend("\x1b[C"); e.preventDefault(); }
+  else if (k === "ArrowLeft") { termSend("\x1b[D"); e.preventDefault(); }
+  else if (k.length === 1 && !e.metaKey && !e.altKey) { termSend(k); e.preventDefault(); }
+});
+
 async function init() {
   let devices = [];
   try { devices = (await api("/api/devices")).devices; } catch (e) { enterSetup([]); return; }
@@ -209,15 +268,27 @@ async function init() {
     $("#screen").style.display = "";
     const img = $("#stream");
     img.dataset.live = "1";
-    img.src = `/api/devices/${DEV}/stream.mjpg`;
-    img.onerror = () => { img.dataset.live = ""; };
+    // Wake and unlock before the first MJPEG frame; a sleeping TCG guest
+    // captures as a black frame and some browsers keep that first frame.
+    await postDevice(DEV, "key", { key: 224 }).catch(() => {});
+    await postDevice(DEV, "shell", { cmd: "wm dismiss-keyguard" }).catch(() => {});
+    img.src = `/api/devices/${DEV}/stream.mjpg?t=${Date.now()}`;
     $msg(`streaming <span class="ok">${DEV}</span> — live framebuffer`);
     pollLog();
     setInterval(pollLog, 2500);
-    // If the MJPEG stream drops, fall back to periodic stills.
+    connectPty();
+    // If MJPEG never delivers a first frame (slow TCG guest or a browser
+    // that refuses multipart/x-mixed-replace), fall back to periodic stills.
+    setTimeout(() => {
+      if (img.dataset.live) {
+        img.dataset.live = "";
+        img.src = `/api/devices/${DEV}/shot?t=${Date.now()}`;
+        $msg(`stream slow on <span class="ok">${DEV}</span> — using still frames`);
+      }
+    }, 15000);
     setInterval(() => {
       if (!img.dataset.live) img.src = `/api/devices/${DEV}/shot?t=${Date.now()}`;
-    }, 5000);
+    }, 15000);
   } else {
     enterSetup(devices);
   }
@@ -284,7 +355,7 @@ $$("[data-fps]").forEach((b) => b.addEventListener("click", () => {
     .catch((e) => $msg(`fps failed: ${e.message}`));
 }));
 
-$("#stream").addEventListener("click", async (e) => {
+$("#screen").addEventListener("click", async (e) => {
   const r = e.target.getBoundingClientRect();
   const x = ((e.clientX - r.left) / r.width) * 100;
   const y = ((e.clientY - r.top) / r.height) * 100;
@@ -316,18 +387,20 @@ $("#installForm").addEventListener("submit", async (e) => {
 
 $("#termForm").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const cmd = $("#termCmd").value.trim();
-  if (!cmd) return;
-  const view = $("#termView");
-  view.textContent += `$ ${cmd}\n`;
+  const cmd = $("#termCmd").value;
+  if (termWS && termWS.readyState === WebSocket.OPEN) {
+    termSend(cmd + "\r");
+    $("#termCmd").value = "";
+    return;
+  }
+  if (!cmd.trim()) return;
+  termAppend(`$ ${cmd}\n`);
   try {
     const r = await postDevice(DEV, "shell", { cmd });
-    const out = r.out || "";
-    view.textContent += out + (out && !out.endsWith("\n") ? "\n" : "");
+    termAppend((r.out || "") + (r.out && !r.out.endsWith("\n") ? "\n" : ""));
   } catch (err) {
-    view.textContent += `error: ${err.message}\n`;
+    termAppend(`error: ${err.message}\n`);
   }
-  view.scrollTop = view.scrollHeight;
   $("#termCmd").value = "";
 });
 

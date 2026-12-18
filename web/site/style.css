@@ -172,3 +172,5 @@ footer { margin-top: 60px; border-top: 1px solid var(--line); padding: 22px 0 40
   .topbar { flex-wrap: wrap; }
   .topbar nav { margin-left: 0; }
 }
+
+.hidden { display: none !important; }

@@ -1,7 +1,8 @@
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::adb::{self, Adb};
@@ -31,6 +32,7 @@ impl Ctx {
     }
 }
 
+#[derive(Clone)]
 pub struct UpOpts {
     pub api: Option<u32>,
     pub image: Option<String>,
@@ -48,6 +50,7 @@ pub struct UpOpts {
     pub camera_front: String,
     pub storage_mb: Option<u32>,
     pub writable_system: bool,
+    pub bluetooth: bool,
 }
 
 pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
@@ -128,7 +131,7 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
     }
     avd::ensure_avd(&g)?;
     adb::warm_server();
-    let snapshots_ok = util::snapshots_supported();
+    let snapshots_ok = util::snapshots_supported_at(&g.snapshot_dir());
     let snapshot_ready = o.snapshot && snapshots_ok && g.snapshot_dir().is_dir();
     if o.snapshot && !snapshots_ok {
         log("overlayfs/aufs: quick-boot snapshots are unsupported here; cold booting");
@@ -146,15 +149,35 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
         o.wipe,
     )?;
     let adb = Adb::new(&g.serial())?;
-    let secs = avd::wait_boot(&adb, Duration::from_secs(o.timeout), Some(g.port))?;
-    avd::configure(&adb);
-    if o.snapshot && snapshots_ok {
+    let mut boot = avd::wait_boot(&adb, Duration::from_secs(o.timeout), Some(g.port));
+    if snapshot_ready && boot.is_err() {
+        log("quick-boot snapshot failed to boot; falling back to a cold boot");
+        let _ = fs::remove_dir_all(g.snapshot_dir());
+        avd::stop(g.port);
+        std::thread::sleep(Duration::from_secs(2));
+        avd::launch(&g, o.memory, o.cores, None, o.wipe)?;
+        boot = avd::wait_boot(&adb, Duration::from_secs(o.timeout), Some(g.port));
+    }
+    let mut secs = boot?;
+    avd::configure(&adb, o.bluetooth);
+    let mut display = wait_display(&adb, Duration::from_secs(90));
+    if snapshot_ready && display.as_ref().map_or(false, |d| !d.live()) {
+        log("quick-boot snapshot came up black; falling back to a cold boot");
+        let _ = fs::remove_dir_all(g.snapshot_dir());
+        adb.reboot()?;
+        secs = avd::wait_boot(&adb, Duration::from_secs(o.timeout), Some(g.port))?;
+        avd::configure(&adb, o.bluetooth);
+        display = wait_display(&adb, Duration::from_secs(90));
+    }
+    // Only seed a snapshot on the first cold boot. A snapshot that loads black
+    // is deleted by the fallback above and not re-saved, so `--fast` cannot
+    // lock the AVD into a black-screen loop.
+    if o.snapshot && snapshots_ok && !snapshot_ready && display.as_ref().map_or(true, |d| d.live()) {
         if avd::save_snapshot(&adb).is_ok() {
             log("quickboot snapshot saved");
         }
     }
     let props = adb.props();
-    let display = screen_stats(&adb);
     if let Some(d) = &display {
         if !d.live() {
             log(&format!(
@@ -184,7 +207,100 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
     Ok(())
 }
 
-pub fn down(ctx: &Ctx, all: bool) -> Result<(), String> {
+pub fn pool(
+    ctx: &Ctx,
+    sub: &str,
+    count: u16,
+    base_port: u16,
+    opts: &UpOpts,
+    allow_slow: bool,
+) -> Result<(), String> {
+    let state = util::home().join(".statica/pool.tsv");
+    match sub {
+        "up" => {
+            if count == 0 {
+                return Err("pool up needs a count greater than zero".into());
+            }
+            if count > 1 && !Path::new("/dev/kvm").exists() && !allow_slow {
+                return Err(format!(
+                    "this host has no /dev/kvm: {count} TCG guests will starve each other (system_server ANRs/crashes). \
+                     Pass --allow-slow to try anyway, or run one guest at a time."
+                ));
+            }
+            let mut rows = Vec::new();
+            for i in 0..count {
+                let port = base_port
+                    .checked_add(i)
+                    .ok_or("pool port overflow")?;
+                let mut o = opts.clone();
+                o.port = Some(port);
+                o.snapshot = false;
+                log(&format!("pool: starting port {port} ({}/{count})", i + 1));
+                up(ctx, &o)?;
+                rows.push(format!("{port}\t{}\n", Guest::new(o.api, o.image.clone(), o.abi.clone(), Some(port)).name()));
+                let _ = fs::write(&state, rows.concat());
+            }
+            let body = rows.concat();
+            ctx.emit(
+                &format!("pool up: {count} guest(s) from {base_port}"),
+                &format!("{{\"pool\":\"up\",\"count\":{count},\"base_port\":{base_port}}}"),
+            );
+            let _ = body;
+            Ok(())
+        }
+        "down" => {
+            let text = fs::read_to_string(&state).unwrap_or_default();
+            let mut stopped = 0usize;
+            for line in text.lines() {
+                if let Some(port) = line.split_whitespace().next().and_then(|p| p.parse::<u16>().ok()) {
+                    if avd::stop(port) {
+                        stopped += 1;
+                    }
+                }
+            }
+            let _ = fs::remove_file(&state);
+            ctx.emit(
+                &format!("pool down: stopped {stopped} guest(s)"),
+                &format!("{{\"pool\":\"down\",\"stopped\":{stopped}}}"),
+            );
+            Ok(())
+        }
+        "status" => {
+            let text = fs::read_to_string(&state).unwrap_or_default();
+            let mut rows = Vec::new();
+            for line in text.lines() {
+                let mut it = line.split_whitespace();
+                let port = it.next().and_then(|p| p.parse::<u16>().ok());
+                let avd = it.next().unwrap_or("?");
+                if let Some(port) = port {
+                    let serial = format!("emulator-{port}");
+                    let state = Adb::new(&serial)
+                        .ok()
+                        .map(|a| if a.booted() { "running" } else if a.alive() { "booting" } else { "stopped" })
+                        .unwrap_or("stopped");
+                    rows.push(format!("{port}\t{avd}\t{state}"));
+                }
+            }
+            if rows.is_empty() {
+                rows.push("(no pool; run `statica pool up N`)".into());
+            }
+            let body = rows.join("\n");
+            ctx.emit(&body, &format!("{{\"pool\":{}}}", jstr(&body)));
+            Ok(())
+        }
+        other => Err(format!("pool: unknown {other:?} (up|down|status)")),
+    }
+}
+
+pub fn down(ctx: &Ctx, all: bool, save: bool) -> Result<(), String> {
+    if save && !all {
+        if let Ok(adb) = ctx.adb() {
+            match avd::save_snapshot(&adb) {
+                Ok(()) => log("saved quick-boot snapshot"),
+                Err(e) => log(&format!("snapshot save skipped: {e}")),
+            }
+        }
+    }
     if all {
         let mut stopped = Vec::new();
         for d in adb::devices() {
@@ -274,7 +390,7 @@ pub fn status(ctx: &Ctx) -> Result<(), String> {
 pub fn wait(ctx: &Ctx, timeout: u64) -> Result<(), String> {
     let adb = ctx.adb()?;
     let secs = avd::wait_boot(&adb, Duration::from_secs(timeout), ctx.port)?;
-    avd::configure(&adb);
+    avd::configure(&adb, false);
     log(&format!("booted in {secs}s"));
     ctx.emit("", &format!("{{\"booted\":true,\"seconds\":{secs}}}"));
     Ok(())
@@ -298,6 +414,10 @@ fn walk_files(dir: &Path) -> Vec<PathBuf> {
 #[derive(Default)]
 struct InstallPlan {
     apks: Vec<PathBuf>,
+    /// APKs that must be installed together (`install-multiple`): a split set
+    /// from one `.apks`/`.xapk` or one directory. Separate `--apk` files are
+    /// separate groups and install one by one.
+    groups: Vec<Vec<PathBuf>>,
     obbs: Vec<PathBuf>,
     imports: Vec<PathBuf>,
     temps: Vec<PathBuf>,
@@ -359,6 +479,7 @@ fn plan_install(paths: &[String]) -> Result<InstallPlan, String> {
             if found.is_empty() {
                 return Err(format!("no .apk files in {}", path.display()));
             }
+            plan.groups.push(found.clone());
             plan.apks.extend(found);
             continue;
         }
@@ -367,7 +488,10 @@ fn plan_install(paths: &[String]) -> Result<InstallPlan, String> {
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
         match ext.as_str() {
-            "apk" => plan.apks.push(path),
+            "apk" => {
+                plan.groups.push(vec![path.clone()]);
+                plan.apks.push(path);
+            }
             "apks" | "xapk" => {
                 let tmp = temp_dir(&ext)?;
                 unzip_to(&path, &tmp)?;
@@ -382,6 +506,7 @@ fn plan_install(paths: &[String]) -> Result<InstallPlan, String> {
                     let _ = fs::remove_dir_all(&tmp);
                     return Err(format!("{} contains no .apk files", path.display()));
                 }
+                plan.groups.push(apks.clone());
                 plan.apks.extend(apks);
                 plan.obbs.extend(
                     files
@@ -509,6 +634,7 @@ pub fn install(
     paths: &[String],
     replace_system: bool,
     pkg_hint: Option<&str>,
+    abi: Option<&str>,
 ) -> Result<(), String> {
     let plan = plan_install(paths)?;
     let adb = match ctx.adb() {
@@ -522,37 +648,42 @@ pub fn install(
         let started = Instant::now();
         let mut pkg = pkg_hint.unwrap_or("").to_string();
         let mut ms = 0u128;
-        if !plan.apks.is_empty() {
+        for group in &plan.groups {
             let mut args: Vec<String> = vec!["install".into(), "-r".into(), "-g".into(), "-t".into()];
-            if plan.apks.len() > 1 {
+            if group.len() > 1 {
                 args[0] = "install-multiple".into();
             }
-            for a in &plan.apks {
+            if let Some(abi) = abi {
+                args.push("--abi".into());
+                args.push(abi.to_string());
+            }
+            for a in group {
                 args.push(a.display().to_string());
             }
             let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-            if pkg.is_empty() {
-                pkg = plan
-                    .apks
+            let group_pkg = if pkg.is_empty() {
+                group
                     .first()
                     .and_then(|p| apk_info(p).ok())
                     .map(|i| i.package)
-                    .unwrap_or_default();
-            }
+                    .unwrap_or_default()
+            } else {
+                pkg.clone()
+            };
             let first = adb.out(&refs);
             let out = match first {
                 Ok(o) if o.contains("Success") => o,
-                Ok(_) if replace_system => replace_system_apk(&adb, &pkg, &refs)?,
+                Ok(_) if replace_system => replace_system_apk(&adb, &group_pkg, &refs)?,
                 Ok(o) => return Err(format!("install failed: {o}")),
-                Err(e) if e.contains("UPDATE_INCOMPATIBLE") && !pkg.is_empty() => {
+                Err(e) if e.contains("UPDATE_INCOMPATIBLE") && !group_pkg.is_empty() => {
                     // A debug rebuild signed with another key cannot replace the installed copy.
                     if replace_system {
-                        replace_system_apk(&adb, &pkg, &refs)?
+                        replace_system_apk(&adb, &group_pkg, &refs)?
                     } else {
                         log(&format!(
-                            "signature mismatch for {pkg}: removing the installed copy (its data is lost) and retrying"
+                            "signature mismatch for {group_pkg}: removing the installed copy (its data is lost) and retrying"
                         ));
-                        let _ = adb.out(&["uninstall", &pkg]);
+                        let _ = adb.out(&["uninstall", &group_pkg]);
                         adb.out(&refs)?
                     }
                 }
@@ -561,8 +692,14 @@ pub fn install(
             if !out.contains("Success") {
                 return Err(format!("install failed: {out}"));
             }
+            if pkg.is_empty() {
+                pkg = group_pkg;
+            }
             ms = started.elapsed().as_millis();
-            log(&format!("installed {} apk(s) in {ms}ms", plan.apks.len()));
+            log(&format!(
+                "installed {} apk(s) in {ms}ms",
+                group.len()
+            ));
         }
         let obbs = push_obbs(&adb, &pkg, &plan.obbs)?;
         let imports = import_packs(&adb, &plan.imports)?;
@@ -742,6 +879,19 @@ impl ScreenStats {
 
 /// Raw screencap keeps the pixel buffer uncompressed, so a byte histogram is a
 /// cheap way to tell a rendered UI from a uniform (black) frame without a PNG decoder.
+/// Poll the framebuffer until it renders or `timeout` elapses. SwiftShader needs
+/// a few seconds after `boot_completed` before the launcher draws a real frame.
+fn wait_display(adb: &Adb, timeout: Duration) -> Option<ScreenStats> {
+    let start = Instant::now();
+    loop {
+        let stats = screen_stats(adb);
+        if stats.as_ref().map_or(false, |d| d.live()) || start.elapsed() >= timeout {
+            return stats;
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    }
+}
+
 pub fn screen_stats(adb: &Adb) -> Option<ScreenStats> {
     let raw = adb.exec_out(&["exec-out", "screencap"]).ok()?;
     if raw.len() < 16 {
@@ -1271,9 +1421,10 @@ pub fn crash_blocks(log: &str, pkg: &str) -> Vec<String> {
     let mut i = 0;
     while i < lines.len() {
         if is_crash_start(lines[i]) {
-            let cap = (i + 256).min(lines.len());
+            // Native tombstones (C++/Rust/NDK .so faults) can run hundreds of
+            // frames; capture the whole block until the next crash header.
             let mut end = i + 1;
-            while end < cap && !is_crash_start(lines[end]) {
+            while end < lines.len() && !is_crash_start(lines[end]) {
                 end += 1;
             }
             let block = lines[i..end].join("\n");
@@ -1506,7 +1657,7 @@ pub fn smoke(ctx: &Ctx, o: &SmokeOpts) -> Result<(), String> {
 
     // Fresh buffer so the report only carries this run's evidence.
     let _ = adb.out(&["logcat", "-c"]);
-    let install_err = install(ctx, &paths, false, Some(&package)).err();
+    let install_err = install(ctx, &paths, false, Some(&package), None).err();
     md.push_str(&format!(
         "- install: {}\n",
         if install_err.is_some() { "failed" } else { "success" }
@@ -1680,6 +1831,222 @@ pub fn pull(ctx: &Ctx, remote: &str, local: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub fn keymap(
+    ctx: &Ctx,
+    path: &str,
+    press: Option<&str>,
+    list: bool,
+) -> Result<(), String> {
+    use std::collections::HashMap;
+    let text = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+    let mut keys: HashMap<String, Vec<String>> = HashMap::new();
+    for (lineno, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let key = parts.next().ok_or_else(|| format!("line {}: missing key", lineno + 1))?;
+        let action: Vec<String> = parts.map(|s| s.to_string()).collect();
+        if action.is_empty() {
+            return Err(format!("line {}: {key} has no action", lineno + 1));
+        }
+        keys.insert(key.to_string(), action);
+    }
+    if list {
+        let mut rows: Vec<String> = keys
+            .iter()
+            .map(|(k, v)| format!("{k}\t{}", v.join(" ")))
+            .collect();
+        rows.sort();
+        let body = rows.join("\n");
+        ctx.emit(&body, &format!("{{\"keys\":{}}}", jstr(&body)));
+        return Ok(());
+    }
+    let key = press.ok_or("keymap needs --press KEY (or --list)")?;
+    let action = keys
+        .get(key)
+        .ok_or_else(|| format!("keymap has no binding for {key:?}"))?;
+    let adb = ctx.adb()?;
+    let dims = adb
+        .sh_try("wm size")
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| {
+                    let l = l.trim();
+                    let p = l.strip_prefix("Override size: ").or_else(|| l.strip_prefix("Physical size: "))?;
+                    let (w, h) = p.split_once('x')?;
+                    Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?))
+                })
+        })
+        .unwrap_or((1080.0, 2400.0));
+    let coord = |value: &str, max: f64| -> Result<i32, String> {
+        let v = if let Some(pct) = value.strip_suffix('%') {
+            pct.parse::<f64>()
+                .map_err(|_| format!("bad percentage {value:?}"))?
+                * max
+                / 100.0
+        } else {
+            value
+                .parse::<f64>()
+                .map_err(|_| format!("bad coordinate {value:?}"))?
+        };
+        Ok(v.round() as i32)
+    };
+    let need = |n: usize| -> Result<(), String> {
+        if action.len() < n + 1 {
+            Err(format!("{key}: action needs at least {n} argument(s)"))
+        } else {
+            Ok(())
+        }
+    };
+    let out = match action[0].as_str() {
+        "tap" => {
+            need(2)?;
+            let x = coord(&action[1], dims.0)?;
+            let y = coord(&action[2], dims.1)?;
+            adb.sh(&format!("input tap {x} {y}"))?
+        }
+        "longpress" => {
+            need(2)?;
+            let x = coord(&action[1], dims.0)?;
+            let y = coord(&action[2], dims.1)?;
+            let ms = action.get(3).and_then(|v| v.parse().ok()).unwrap_or(600);
+            adb.sh(&format!("input swipe {x} {y} {x} {y} {ms}"))?
+        }
+        "swipe" => {
+            need(4)?;
+            let x1 = coord(&action[1], dims.0)?;
+            let y1 = coord(&action[2], dims.1)?;
+            let x2 = coord(&action[3], dims.0)?;
+            let y2 = coord(&action[4], dims.1)?;
+            let ms = action.get(5).and_then(|v| v.parse().ok()).unwrap_or(300);
+            adb.sh(&format!("input swipe {x1} {y1} {x2} {y2} {ms}"))?
+        }
+        "key" => {
+            need(1)?;
+            let code = action[1]
+                .parse::<u32>()
+                .map_err(|_| format!("{key}: keycode must be numeric"))?;
+            adb.sh(&format!("input keyevent {code}"))?
+        }
+        "text" => {
+            need(1)?;
+            let text = action[1..].join(" ").replace(' ', "%s");
+            adb.sh(&format!("input text {}", shq(&text)))?
+        }
+        other => return Err(format!("{key}: unknown action {other:?}")),
+    };
+    let summary = format!("{key} -> {}", action.join(" "));
+    ctx.emit(
+        &format!("{summary}\n{out}"),
+        &format!("{{\"key\":{},\"action\":{},\"output\":{}}}", jstr(key), jstr(&action.join(" ")), jstr(&out)),
+    );
+    Ok(())
+}
+
+pub fn sync(
+    ctx: &Ctx,
+    local: &str,
+    remote: &str,
+    watch: bool,
+    interval: u64,
+) -> Result<(), String> {
+    use std::collections::HashMap;
+    use std::time::UNIX_EPOCH;
+    let adb = ctx.adb()?;
+    let local_path = Path::new(local);
+    if !local_path.exists() {
+        return Err(format!("{local} does not exist"));
+    }
+    fn snapshot(root: &Path) -> HashMap<PathBuf, (u64, u128)> {
+        fn walk(dir: &Path, root: &Path, out: &mut HashMap<PathBuf, (u64, u128)>) {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        walk(&path, root, out);
+                    } else if path.is_file() {
+                        if let Ok(meta) = entry.metadata() {
+                            let mtime = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_nanos())
+                                .unwrap_or(0);
+                            let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+                            out.insert(rel, (meta.len(), mtime));
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = HashMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+    fn push_file(adb: &Adb, local: &Path, remote: &str) -> Result<(), String> {
+        let parent = Path::new(remote).parent().unwrap_or(Path::new("/sdcard"));
+        adb.sh(&format!("mkdir -p {}", shq(&parent.display().to_string())))?;
+        adb.out(&["push", &local.display().to_string(), remote])?;
+        Ok(())
+    }
+
+    if local_path.is_file() {
+        adb.sh(&format!(
+            "mkdir -p {}",
+            shq(Path::new(remote).parent().unwrap_or(Path::new("/sdcard")).display().to_string().as_str())
+        ))?;
+        adb.out(&["push", local, remote])?;
+        ctx.emit(
+            &format!("synced {local} -> {remote}"),
+            &format!("{{\"synced\":1,\"local\":{},\"remote\":{}}}", jstr(local), jstr(remote)),
+        );
+        return Ok(());
+    }
+    if !local_path.is_dir() {
+        return Err(format!("{local} is neither a file nor a directory"));
+    }
+    adb.sh(&format!("mkdir -p {}", shq(remote)))?;
+    adb.out(&["push", &format!("{}/.", local.trim_end_matches('/')), remote])?;
+    let mut known = snapshot(local_path);
+    log(&format!("synced {} files -> {remote}", known.len()));
+    if !watch {
+        ctx.emit(
+            &format!("synced {} files -> {remote}", known.len()),
+            &format!("{{\"synced\":{},\"local\":{},\"remote\":{}}}", known.len(), jstr(local), jstr(remote)),
+        );
+        return Ok(());
+    }
+    log(&format!("watching {local} every {interval}s (Ctrl-C to stop)"));
+    loop {
+        std::thread::sleep(Duration::from_secs(interval.max(1)));
+        let now = snapshot(local_path);
+        let mut changed = 0usize;
+        for (rel, stamp) in &now {
+            if known.get(rel) != Some(stamp) {
+                let src = local_path.join(rel);
+                let dst = format!("{}/{}", remote.trim_end_matches('/'), rel.display());
+                if let Err(e) = push_file(&adb, &src, &dst) {
+                    log(&format!("sync {} failed: {e}", rel.display()));
+                } else {
+                    changed += 1;
+                }
+            }
+        }
+        if changed > 0 {
+            log(&format!("synced {changed} changed file(s)"));
+            if ctx.json {
+                ctx.emit(
+                    "",
+                    &format!("{{\"synced\":{changed},\"watching\":true}}"),
+                );
+            }
+        }
+        known = now;
+    }
+}
+
 pub fn push(ctx: &Ctx, local: &str, remote: &str) -> Result<(), String> {
     let adb = ctx.adb()?;
     adb.out(&["push", local, remote])?;
@@ -1803,7 +2170,7 @@ pub fn perms(ctx: &Ctx, pkg: &str) -> Result<(), String> {
 ///   game res high|low|native [DENSITY]
 ///   game fps 24|30|60|none
 ///   game mode game|normal
-///   game logcat [unity|unreal|godot|flutter|cocos|libgdx]
+///   game logcat [unity|unreal|godot|flutter|cocos|libgdx|bedrock|berry|pojav]
 ///   game status
 /// Read the effective framebuffer size, preferring an `wm size` override.
 fn display_size(adb: &Adb) -> Option<(u32, u32)> {
@@ -2231,6 +2598,7 @@ pub fn setup(ctx: &Ctx, fast: bool) -> Result<(), String> {
         camera_front: "none".to_string(),
         storage_mb: None,
         writable_system: false,
+        bluetooth: false,
     };
     up(ctx, &opts)?;
     let adb = ctx.adb()?;
@@ -2316,7 +2684,7 @@ pub fn doctor(ctx: &Ctx) -> Result<(), String> {
     let emu_ok = avd::emulator_bin().is_file();
     let java = util::java_home();
     let kvm = Path::new("/dev/kvm").exists();
-    let avds: Vec<String> = fs::read_dir(util::home().join(".android/avd"))
+    let avds: Vec<String> = fs::read_dir(avd::avd_home())
         .map(|rd| {
             rd.flatten()
                 .filter_map(|e| {
@@ -2344,6 +2712,11 @@ pub fn doctor(ctx: &Ctx) -> Result<(), String> {
         format!("kvm: {}", if kvm { "available" } else { "absent (TCG software emulation)" }),
         format!("host cpus: {cpus}"),
         format!("avds: {}", if avds.is_empty() { "none".to_string() } else { avds.join(", ") }),
+        format!(
+            "avd home: {} ({})",
+            avd::avd_home().display(),
+            util::fs_type(&avd::avd_home()).unwrap_or_else(|| "unknown".into())
+        ),
         format!("system images: {}", avd::IMAGE_PRESETS.join(", ")),
         format!("gpu modes: {}", avd::GPU_MODES.join(", ")),
     ];
@@ -2363,6 +2736,13 @@ pub fn doctor(ctx: &Ctx) -> Result<(), String> {
     }
     if !kvm && emu_ok {
         warnings.push("no /dev/kvm: guests run under TCG (slow, 4-7 min cold boot)".to_string());
+    }
+    if let Some(fs) = util::fs_type(&avd::avd_home()) {
+        if fs == "overlay" || fs == "aufs" {
+            warnings.push(format!(
+                "AVD home is on {fs}: quick-boot snapshots are skipped; set STATICA_AVD_HOME to an ext4 path (e.g. /workspace/.android-avd)"
+            ));
+        }
     }
     for w in &warnings {
         lines.push(format!("warning: {w}"));
@@ -2401,7 +2781,7 @@ pub fn doctor(ctx: &Ctx) -> Result<(), String> {
 }
 
 pub fn avds(ctx: &Ctx) -> Result<(), String> {
-    let dir = util::home().join(".android/avd");
+    let dir = avd::avd_home();
     let mut names: Vec<String> = fs::read_dir(&dir)
         .map(|rd| {
             rd.flatten()
@@ -2426,7 +2806,324 @@ pub fn avds(ctx: &Ctx) -> Result<(), String> {
     Ok(())
 }
 
-pub fn shell(ctx: &Ctx, cmd: Option<&str>, interactive: bool) -> Result<(), String> {
+// ---------------------------------------------------------------- persistent shell sessions
+// A detached daemon keeps one `adb shell -t -t` alive per session. Clients
+// send one command at a time over a Unix socket, so cwd, exported env and
+// background jobs survive separate `statica shell --session` invocations.
+
+fn session_dir() -> PathBuf {
+    util::home().join(".statica/sessions")
+}
+
+fn session_socket(name: &str) -> Result<PathBuf, String> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false)
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(format!("invalid session name {name:?}"));
+    }
+    let dir = session_dir();
+    util::ensure_dir(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir.join(format!("{name}.sock")))
+}
+
+fn read_u32(r: &mut impl Read) -> std::io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn write_u32(w: &mut impl Write, n: u32) -> std::io::Result<()> {
+    w.write_all(&n.to_le_bytes())
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn pump<R: Read + Send + 'static>(mut reader: R, tx: mpsc::Sender<Vec<u8>>) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn session_connect(name: &str, serial: &str) -> Result<std::os::unix::net::UnixStream, String> {
+    use std::os::unix::net::UnixStream;
+    let sock = session_socket(name)?;
+    if let Ok(stream) = UnixStream::connect(&sock) {
+        return Ok(stream);
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+    let log_path = session_dir().join(format!("{name}.log"));
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("open {}: {e}", log_path.display()))?;
+    Command::new(exe)
+        .args(["__session", name, serial])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log)
+        .spawn()
+        .map_err(|e| format!("start session daemon: {e}"))?;
+    for _ in 0..60 {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Ok(stream) = UnixStream::connect(&sock) {
+            return Ok(stream);
+        }
+    }
+    Err(format!(
+        "session daemon did not start; see {}",
+        log_path.display()
+    ))
+}
+
+fn session_stop(name: &str) -> Result<(), String> {
+    use std::os::unix::net::UnixStream;
+    let sock = session_socket(name)?;
+    if let Ok(mut stream) = UnixStream::connect(&sock) {
+        let _ = write_u32(&mut stream, 0);
+    }
+    let _ = fs::remove_file(&sock);
+    log(&format!("session {name} stopped"));
+    Ok(())
+}
+
+fn session_run(
+    ctx: &Ctx,
+    name: &str,
+    cmd: &str,
+    cwd: Option<&str>,
+    envs: &[String],
+) -> Result<(), String> {
+    let mut full = String::new();
+    if let Some(dir) = cwd {
+        full.push_str("cd ");
+        full.push_str(&shq(dir));
+        full.push_str(" && ");
+    }
+    for env in envs {
+        let (key, value) = env
+            .split_once('=')
+            .ok_or_else(|| format!("--env needs KEY=VALUE, got {env:?}"))?;
+        if key.is_empty()
+            || !key
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphabetic() || c == '_')
+                .unwrap_or(false)
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(format!("--env has an invalid name {key:?}"));
+        }
+        full.push_str(&format!("export {}={}; ", shq(key), shq(value)));
+    }
+    full.push_str(cmd);
+    let mut stream = session_connect(name, &ctx.serial)?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(300)))
+        .map_err(|e| format!("session timeout: {e}"))?;
+    let bytes = full.as_bytes();
+    write_u32(&mut stream, bytes.len() as u32).map_err(|e| format!("session write: {e}"))?;
+    stream.write_all(bytes).map_err(|e| format!("session write: {e}"))?;
+    let code = read_u32(&mut stream).map_err(|e| format!("session read: {e}"))? as i32;
+    let len = read_u32(&mut stream).map_err(|e| format!("session read: {e}"))? as usize;
+    let mut out = vec![0u8; len];
+    stream
+        .read_exact(&mut out)
+        .map_err(|e| format!("session read: {e}"))?;
+    let text = String::from_utf8_lossy(&out);
+    if ctx.json {
+        ctx.emit(
+            "",
+            &format!(
+                "{{\"session\":{},\"exit\":{code},\"output\":{}}}",
+                jstr(name),
+                jstr(&text)
+            ),
+        );
+    } else {
+        print!("{text}");
+    }
+    if code != 0 {
+        return Err(format!("session {name} command exited with {code}"));
+    }
+    Ok(())
+}
+
+pub fn session_daemon(name: &str, serial: &str) -> Result<(), String> {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let sock = session_socket(name)?;
+    if sock.exists() {
+        if UnixStream::connect(&sock).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&sock);
+    }
+    let listener = UnixListener::bind(&sock).map_err(|e| format!("bind {}: {e}", sock.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
+    }
+    let adb = adb::adb_path();
+    if !adb.is_file() {
+        return Err(format!("adb not found at {}", adb.display()));
+    }
+    let mut child = Command::new(&adb)
+        .args(["-s", serial, "shell", "-t", "-t"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("start adb shell: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("adb shell has no stdin")?;
+    let (tx, rx) = mpsc::channel();
+    if let Some(out) = child.stdout.take() {
+        let tx_out = tx.clone();
+        std::thread::spawn(move || pump(out, tx_out));
+    }
+    if let Some(err) = child.stderr.take() {
+        std::thread::spawn(move || pump(err, tx));
+    }
+    let _ = stdin.write_all(b"stty -echo; export PS1=''; unset PROMPT_COMMAND\n");
+    let _ = stdin.flush();
+    std::thread::sleep(Duration::from_millis(300));
+    while rx.try_recv().is_ok() {}
+    let mut counter = 0u64;
+    let mut stopping = false;
+    for conn in listener.incoming() {
+        if stopping {
+            break;
+        }
+        let mut stream = match conn {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+        loop {
+            let len = match read_u32(&mut stream) {
+                Ok(0) => {
+                    stopping = true;
+                    break;
+                }
+                Ok(n) => n as usize,
+                Err(_) => break,
+            };
+            if len > 1_000_000 {
+                break;
+            }
+            let mut cmd = vec![0u8; len];
+            if stream.read_exact(&mut cmd).is_err() {
+                break;
+            }
+            while rx.try_recv().is_ok() {}
+            counter += 1;
+            let marker = format!("__STATICA_DONE_{counter}__:");
+            let script = format!(
+                "{}\nprintf '\\n__STATICA_DONE_%s__:%s\\n' \"{counter}\" \"$?\"\n",
+                String::from_utf8_lossy(&cmd)
+            );
+            if stdin.write_all(script.as_bytes()).is_err() || stdin.flush().is_err() {
+                break;
+            }
+            let deadline = Instant::now() + Duration::from_secs(300);
+            let mut out = Vec::new();
+            let (code, body) = loop {
+                match rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(chunk) => {
+                        out.extend_from_slice(&chunk);
+                        if let Some(pos) = find_bytes(&out, marker.as_bytes()) {
+                            let after = &out[pos + marker.len()..];
+                            let end = after
+                                .iter()
+                                .position(|&b| b == b'\n' || b == b'\r')
+                                .unwrap_or(after.len());
+                            let code = String::from_utf8_lossy(&after[..end])
+                                .trim()
+                                .parse::<i32>()
+                                .unwrap_or(1);
+                            break (code, out[..pos].to_vec());
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
+                        break (-1, b"session command timed out".to_vec());
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        break (-1, b"guest shell exited".to_vec());
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            };
+            let cmd_text = String::from_utf8_lossy(&cmd);
+            let body_text = String::from_utf8_lossy(&body);
+            let mut lines: Vec<&str> = body_text
+                .lines()
+                .filter(|l| !l.contains("__STATICA_DONE_%s__") && !l.contains("stty -echo; export PS1"))
+                .collect();
+            while lines
+                .first()
+                .map(|l| l.trim_end_matches('\r').trim() == cmd_text.trim())
+                .unwrap_or(false)
+            {
+                lines.remove(0);
+            }
+            let clean: Vec<u8> = lines.join("\n").into_bytes();
+            if write_u32(&mut stream, code as u32).is_err()
+                || write_u32(&mut stream, clean.len() as u32).is_err()
+                || stream.write_all(&clean).is_err()
+            {
+                break;
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_file(&sock);
+    Ok(())
+}
+
+pub fn shell(
+    ctx: &Ctx,
+    cmd: Option<&str>,
+    interactive: bool,
+    cwd: Option<&str>,
+    envs: &[String],
+    session: Option<&str>,
+    stop_session: bool,
+) -> Result<(), String> {
+    if let Some(name) = session {
+        if stop_session {
+            return session_stop(name);
+        }
+        if interactive {
+            return Err("--session runs persistent commands; use `shell -t` for an attached PTY".into());
+        }
+        let cmd = cmd.ok_or("shell --session needs a command")?;
+        return session_run(ctx, name, cmd, cwd, envs);
+    }
     let adb = ctx.adb()?;
     if interactive || cmd.is_none() {
         let code = adb.interactive_shell(cmd)?;
@@ -2435,12 +3132,53 @@ pub fn shell(ctx: &Ctx, cmd: Option<&str>, interactive: bool) -> Result<(), Stri
         }
         return Ok(());
     }
-    let cmd = cmd.unwrap();
-    let out = adb.sh(cmd)?;
+    let mut full = String::new();
+    if let Some(dir) = cwd {
+        full.push_str("cd ");
+        full.push_str(&shq(dir));
+        full.push_str(" && ");
+    }
+    for env in envs {
+        let (key, value) = env
+            .split_once('=')
+            .ok_or_else(|| format!("--env needs KEY=VALUE, got {env:?}"))?;
+        if key.is_empty()
+            || !key
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphabetic() || c == '_')
+                .unwrap_or(false)
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(format!("--env has an invalid name {key:?}"));
+        }
+        full.push_str(&format!("export {}={}; ", shq(key), shq(value)));
+    }
+    full.push_str(cmd.unwrap());
+    let started = Instant::now();
+    let out = adb.output(&["shell", &full])?;
+    let code = out.status.code().unwrap_or(1);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     if ctx.json {
-        ctx.emit("", &format!("{{\"output\":{}}}", jstr(&out)));
+        ctx.emit(
+            "",
+            &format!(
+                "{{\"exit\":{code},\"command\":{},\"stdout\":{},\"stderr\":{},\"duration_ms\":{}}}",
+                jstr(&full),
+                jstr(&stdout),
+                jstr(&stderr),
+                started.elapsed().as_millis()
+            ),
+        );
     } else {
-        println!("{out}");
+        print!("{stdout}");
+        eprint!("{stderr}");
+    }
+    if code != 0 {
+        return Err(format!("shell exited with {code}"));
     }
     Ok(())
 }
@@ -2543,6 +3281,20 @@ fn intent_command(args: &[String]) -> Result<String, String> {
 // ---------------------------------------------------------------- special permissions
 pub fn appops(ctx: &Ctx, pkg: &str, op: &str, mode: &str) -> Result<(), String> {
     let adb = ctx.adb()?;
+    if mode.is_empty() {
+        let out = adb.sh(&format!("appops get {} {}", shq(pkg), shq(op)))?;
+        let raw = out.trim();
+        let value = raw
+            .strip_prefix(&format!("{op}:"))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(if raw.is_empty() { "default" } else { raw });
+        ctx.emit(
+            &format!("{pkg} {op}: {value}"),
+            &format!("{{\"package\":{},\"op\":{},\"value\":{}}}", jstr(pkg), jstr(op), jstr(value)),
+        );
+        return Ok(());
+    }
     if !matches!(mode, "allow" | "deny" | "ignore" | "default" | "reset") {
         return Err("appops mode must be allow|deny|ignore|default|reset".into());
     }
@@ -2647,6 +3399,24 @@ pub fn run_bin(ctx: &Ctx, local: &str, args: &[String], timeout: Option<u64>) ->
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .ok_or("run-bin needs a file name")?;
+    if let Some(machine) = elf_machine(path) {
+        let guest = adb.props();
+        let abilist = guest.abilist.trim();
+        if !abilist.is_empty() {
+            match abi_for_machine(machine) {
+                Some(needed) if !abilist.split(',').any(|a| a == needed) => {
+                    return Err(format!(
+                        "{name} is {needed} but the guest ABI list is {abilist}; build for one of those ABIs or use a matching guest"
+                    ));
+                }
+                Some("arm64-v8a") if guest.abi.starts_with("x86") => {
+                    log("warning: arm64 binary on an x86_64 guest; native bridge may not cover direct /data/local/tmp execution");
+                }
+                Some(_) => {}
+                None => log(&format!("warning: unknown ELF machine 0x{machine:x}; skipping ABI check")),
+            }
+        }
+    }
     let remote = format!("/data/local/tmp/{name}");
     adb.out(&["push", local, &remote])?;
     adb.sh(&format!("chmod 755 {}", shq(&remote)))?;
@@ -2654,25 +3424,62 @@ pub fn run_bin(ctx: &Ctx, local: &str, args: &[String], timeout: Option<u64>) ->
     if let Some(secs) = timeout {
         cmd.push_str(&format!("timeout {secs} "));
     }
-    cmd.push_str(&format!("./{name}"));
+    cmd.push_str(&format!("./{}", shq(&name)));
     for a in args {
         cmd.push(' ');
         cmd.push_str(&shq(a));
     }
     log(&format!("running {cmd}"));
+    let started = Instant::now();
     let mut c = adb.base();
-    c.arg("shell")
-        .arg(&cmd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    let status = c.status().map_err(|e| format!("run-bin: {e}"))?;
-    let code = status.code().unwrap_or(1);
-    ctx.emit("", &format!("{{\"exit\":{code},\"binary\":{}}}", jstr(&remote)));
+    c.arg("shell").arg(&cmd).stdin(Stdio::null());
+    let (code, stdout, stderr) = if ctx.json {
+        let out = c.output().map_err(|e| format!("run-bin: {e}"))?;
+        (
+            out.status.code().unwrap_or(1),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    } else {
+        c.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        let status = c.status().map_err(|e| format!("run-bin: {e}"))?;
+        (status.code().unwrap_or(1), String::new(), String::new())
+    };
+    let json = format!(
+        "{{\"exit\":{code},\"binary\":{},\"stdout\":{},\"stderr\":{},\"duration_ms\":{}}}",
+        jstr(&remote),
+        jstr(&stdout),
+        jstr(&stderr),
+        started.elapsed().as_millis()
+    );
+    ctx.emit(&format!("{name} exited with {code}"), &json);
     if code != 0 {
         return Err(format!("{name} exited with {code}"));
     }
     Ok(())
+}
+
+fn elf_machine(path: &Path) -> Option<u16> {
+    let mut data = [0u8; 20];
+    fs::File::open(path).ok()?.read_exact(&mut data).ok()?;
+    if &data[..4] != b"\x7fELF" {
+        return None;
+    }
+    match data[5] {
+        1 => Some(u16::from_le_bytes([data[18], data[19]])),
+        2 => Some(u16::from_be_bytes([data[18], data[19]])),
+        _ => None,
+    }
+}
+
+fn abi_for_machine(machine: u16) -> Option<&'static str> {
+    match machine {
+        0x03 => Some("x86"),
+        0x28 => Some("armeabi-v7a"),
+        0x3e => Some("x86_64"),
+        0xb7 => Some("arm64-v8a"),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------- sensors / telephony
@@ -2840,7 +3647,15 @@ pub fn clipboard(ctx: &Ctx, args: &[String]) -> Result<(), String> {
     let adb = ctx.adb()?;
     match args.first().map(|s| s.as_str()) {
         Some("get") | None => {
-            let out = adb.sh("cmd clipboard get")?;
+            let o = adb.output(&["shell", "cmd clipboard get"])?;
+            let out = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            if out.contains("No shell command") || out.trim().is_empty() {
+                return Err("clipboard get: this image exposes no shell clipboard command; use an app-side helper".into());
+            }
             ctx.emit(&out, &format!("{{\"clipboard\":{}}}", jstr(out.trim())));
         }
         Some("set") => {
@@ -2848,11 +3663,30 @@ pub fn clipboard(ctx: &Ctx, args: &[String]) -> Result<(), String> {
             if text.is_empty() {
                 return Err("clipboard set needs text".into());
             }
-            adb.sh(&format!("cmd clipboard set text {}", shq(&text)))?;
+            let o = adb.output(&["shell", &format!("cmd clipboard set text {}", shq(&text))])?;
+            let out = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            if out.contains("No shell command") {
+                return Err("clipboard set: this image exposes no shell clipboard command; use an app-side helper".into());
+            }
             ctx.emit(&format!("clipboard set ({} chars)", text.chars().count()), "{\"clipboard\":\"set\"}");
         }
         Some(other) => return Err(format!("clipboard: unknown {other:?} (get|set TEXT)")),
     }
+    Ok(())
+}
+
+pub fn root(ctx: &Ctx, unroot: bool) -> Result<(), String> {
+    let adb = ctx.adb()?;
+    let out = if unroot { adb.unroot()? } else { adb.root()? };
+    let state = if unroot { "unroot" } else { "root" };
+    ctx.emit(
+        &format!("adbd {state}: {}", out.trim()),
+        &format!("{{\"adbd\":{}}}", jstr(state)),
+    );
     Ok(())
 }
 
@@ -3277,15 +4111,20 @@ fn pinch(adb: &Adb, args: &[String]) -> Result<(String, String), String> {
         return Err("gesture pinch needs in|out".into());
     }
     let dev = touch_device(adb)?;
-    if !adb
-        .sh(&format!("test -w {} && command -v sendevent >/dev/null && echo yes", dev.path))
-        .unwrap_or_default()
-        .contains("yes")
-    {
-        return Err(format!(
-            "{} is not writable or sendevent is missing; pinch needs root (`adb root`) on production devices",
-            dev.path
-        ));
+    let writable = || {
+        adb.sh(&format!("test -w {} && command -v sendevent >/dev/null && echo yes", dev.path))
+            .unwrap_or_default()
+            .contains("yes")
+    };
+    if !writable() {
+        log("pinch: requesting root for sendevent");
+        let _ = adb.root();
+        if !writable() {
+            return Err(format!(
+                "{} is not writable or sendevent is missing; pinch needs root (`statica root`) on production devices",
+                dev.path
+            ));
+        }
     }
     let (w, h) = display_size(adb).unwrap_or((dev.max_x + 1, dev.max_y + 1));
     let cx = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(w / 2);
@@ -3322,6 +4161,10 @@ pub fn inputs(ctx: &Ctx) -> Result<(), String> {
             let t = l.trim();
             t.starts_with("add device")
                 || t.starts_with("name:")
+                || t.contains("ABS_MT_SLOT")
+                || t.contains("ABS_MT_TRACKING_ID")
+                || t.contains("ABS_MT_TOUCH_MAJOR")
+                || t.contains("ABS_MT_PRESSURE")
                 || t.contains("ABS_MT_POSITION")
                 || t.contains("ABS_X")
                 || t.contains("ABS_Y")
@@ -3335,6 +4178,85 @@ pub fn inputs(ctx: &Ctx) -> Result<(), String> {
     Ok(())
 }
 
+pub fn gms(ctx: &Ctx) -> Result<(), String> {
+    let adb = ctx.adb()?;
+    let out = adb
+        .sh_try("pm list packages | grep -E 'com.google.android.gms|com.android.vending|com.google.android.gsf'")
+        .unwrap_or_default();
+    let play = out.contains("com.android.vending");
+    let gms = out.contains("com.google.android.gms");
+    ctx.emit(
+        &format!(
+            "Google Play services: {}\nPlay Store: {}\n{}",
+            if gms { "present" } else { "missing" },
+            if play { "present" } else { "missing" },
+            if play { "sign in manually in the Play Store" } else { "boot --image google_apis_playstore for Play services" }
+        ),
+        &format!("{{\"gms\":{gms},\"play_store\":{play}}}"),
+    );
+    Ok(())
+}
+
+pub fn play(ctx: &Ctx, args: &[String]) -> Result<(), String> {
+    let adb = ctx.adb()?;
+    let cmd = match args.first() {
+        Some(pkg) => format!(
+            "am start -a android.intent.action.VIEW -d {}",
+            shq(&format!("market://details?id={pkg}"))
+        ),
+        None => "am start -n com.android.vending/.AssetBrowserActivity".to_string(),
+    };
+    let out = adb
+        .sh_try(&cmd)
+        .ok_or("Play Store is not installed; boot --image google_apis_playstore")?;
+    if out.contains("Error") || out.contains("does not exist") {
+        return Err("Play Store is not installed; boot --image google_apis_playstore".into());
+    }
+    ctx.emit(&out, &format!("{{\"play\":{}}}", jstr(out.trim())));
+    Ok(())
+}
+
+pub fn camera(ctx: &Ctx) -> Result<(), String> {
+    let mut host = Vec::new();
+    if let Ok(rd) = fs::read_dir("/dev") {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("video") {
+                host.push(format!("/dev/{name}"));
+            }
+        }
+    }
+    host.sort();
+    let adb = ctx.adb()?;
+    let guest = adb
+        .sh_try("dumpsys media.camera | grep -m8 -E 'Camera [0-9]|Number of camera'")
+        .unwrap_or_default();
+    ctx.emit(
+        &format!(
+            "host cameras: {}\nguest cameras:\n{}\nuse --camera-back webcam0|virtualscene|emulated",
+            if host.is_empty() { "none (use virtualscene)".to_string() } else { host.join(", ") },
+            guest.trim()
+        ),
+        &format!("{{\"host\":{},\"guest\":{}}}", jstr(&host.join(",")), jstr(guest.trim())),
+    );
+    Ok(())
+}
+
+pub fn snapshot(ctx: &Ctx, action: &str, name: &str) -> Result<(), String> {
+    let adb = ctx.adb()?;
+    let args = ["emu", "avd", "snapshot", action, name];
+    let out = match action {
+        "list" => adb.out(&["emu", "avd", "snapshot", "list"])?,
+        "save" | "load" | "delete" => adb.out(&args)?,
+        other => return Err(format!("snapshot: unknown {other:?} (list|save|load|delete)")),
+    };
+    ctx.emit(
+        &format!("snapshot {action} {name}: {}", out.trim()),
+        &format!("{{\"snapshot\":{},\"action\":{},\"output\":{}}}", jstr(name), jstr(action), jstr(out.trim())),
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------- native profilers
 pub fn simpleperf(ctx: &Ctx, args: &[String]) -> Result<(), String> {
     let adb = ctx.adb()?;
@@ -3345,19 +4267,38 @@ pub fn simpleperf(ctx: &Ctx, args: &[String]) -> Result<(), String> {
         .and_then(|i| args.get(i + 1))
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(10);
-    if !adb
+    let system_bin = adb.sh_try("command -v simpleperf").unwrap_or_default();
+    let bin = if !system_bin.trim().is_empty() {
+        "simpleperf".to_string()
+    } else if adb
         .sh("test -x /data/local/tmp/simpleperf && echo yes")
         .unwrap_or_default()
         .contains("yes")
     {
-        return Err("simpleperf not found at /data/local/tmp/simpleperf; push the NDK binary and chmod +x it".into());
-    }
+        "./simpleperf".to_string()
+    } else {
+        return Err("simpleperf not found (system image lacks it and /data/local/tmp/simpleperf is missing); push the NDK binary and chmod +x it".into());
+    };
     let pid = adb
         .pid_of(pkg)
         .ok_or_else(|| format!("{pkg} is not running; launch it first"))?;
-    let out = adb.sh(&format!(
-        "cd /data/local/tmp && ./simpleperf record -p {pid} --duration {seconds} -o perf.data && ./simpleperf report -i perf.data"
-    ))?;
+    let run = || -> Result<String, String> {
+        let o = adb.output(&[
+            "shell",
+            &format!("cd /data/local/tmp && {bin} record -p {pid} --duration {seconds} -o perf.data && {bin} report -i perf.data"),
+        ])?;
+        Ok(format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        ))
+    };
+    let mut out = run()?;
+    if out.contains("Permission denied") {
+        log("simpleperf needs root; restarting adbd as root");
+        let _ = adb.root();
+        out = run()?;
+    }
     ctx.emit(
         &out,
         &format!("{{\"package\":{},\"pid\":{},\"seconds\":{},\"report\":{}}}", jstr(pkg), jstr(&pid), seconds, jstr(&out)),
@@ -3384,9 +4325,20 @@ pub fn strace(ctx: &Ctx, args: &[String]) -> Result<(), String> {
     let pid = adb
         .pid_of(pkg)
         .ok_or_else(|| format!("{pkg} is not running; launch it first"))?;
-    let out = adb.sh(&format!(
-        "timeout {seconds} strace -f -tt -T -p {pid} 2>&1"
-    ))?;
+    let run = || -> Result<String, String> {
+        let o = adb.output(&["shell", &format!("timeout {seconds} strace -f -tt -T -p {pid} 2>&1")])?;
+        Ok(format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        ))
+    };
+    let mut out = run()?;
+    if out.contains("ptrace") || out.contains("Permission denied") {
+        log("strace needs root; restarting adbd as root");
+        let _ = adb.root();
+        out = run()?;
+    }
     ctx.emit(
         &out,
         &format!("{{\"package\":{},\"pid\":{},\"seconds\":{},\"strace\":{}}}", jstr(pkg), jstr(&pid), seconds, jstr(&out)),
@@ -3494,40 +4446,232 @@ fn docker_ready() -> Result<(), String> {
         .output()
         .map_err(|e| format!("docker info: {e}"))?;
     if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if err.contains("permission denied") {
+            return Err(format!(
+                "docker socket permission denied: {err}; add your user to the docker group or run the daemon with a reachable socket"
+            ));
+        }
         return Err(format!(
-            "docker daemon is not reachable: {}; start it (e.g. `sudo dockerd &`)",
-            String::from_utf8_lossy(&out.stderr).trim()
+            "docker daemon is not reachable: {err}; start it (e.g. `sudo dockerd &`)"
         ));
     }
     Ok(())
 }
 
+fn binder_available() -> bool {
+    Path::new("/dev/binderfs").exists() || Path::new("/dev/binder").exists()
+}
+
+fn binfmt_aarch64() -> bool {
+    fs::read_dir("/proc/sys/fs/binfmt_misc")
+        .map(|d| {
+            d.flatten().any(|e| {
+                fs::read_to_string(e.path())
+                    .map(|s| s.contains("qemu-aarch64"))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
 /// Run an arm64 Redroid container and attach it over adb. This is the arm64
 /// path on an x86_64 host (the SDK emulator cannot execute arm guests).
+fn redroid_run_args(
+    name: &str,
+    port: u16,
+    image: &str,
+    data_dir: &Path,
+    gpu: &str,
+    width: &str,
+    height: &str,
+    dpi: &str,
+    fps: &str,
+) -> Vec<String> {
+    let mut run: Vec<String> = vec![
+        "run".into(),
+        "-d".into(),
+        "--privileged".into(),
+        "--name".into(),
+        name.to_string(),
+        "-p".into(),
+        format!("{port}:5555"),
+        "-v".into(),
+        format!("{}:/data", data_dir.display()),
+    ];
+    if gpu == "host" {
+        run.push("--device".into());
+        run.push("/dev/dri".into());
+    }
+    run.push(image.to_string());
+    for prop in [
+        format!("androidboot.redroid_gpu_mode={gpu}"),
+        format!("androidboot.redroid_width={width}"),
+        format!("androidboot.redroid_height={height}"),
+        format!("androidboot.redroid_dpi={dpi}"),
+        format!("androidboot.redroid_fps={fps}"),
+    ] {
+        run.push(prop);
+    }
+    run
+}
+
 pub fn redroid(ctx: &Ctx, args: &[String]) -> Result<(), String> {
+    fn env_or(key: &str, default: &str) -> String {
+        std::env::var(key).unwrap_or_else(|_| default.to_string())
+    }
+    fn next(rest: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+        *i += 1;
+        rest.get(*i)
+            .cloned()
+            .ok_or_else(|| format!("{flag} needs a value"))
+    }
+
     let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
-    let name = "statica-redroid";
+    let rest = args.get(1..).unwrap_or(&[]);
+    let mut name = "statica-redroid".to_string();
+    let mut image: Option<String> = None;
+    let mut port: Option<String> = None;
+    let mut gpu = env_or(
+        "STATICA_REDROID_GPU",
+        if Path::new("/dev/dri/renderD128").exists() {
+            "host"
+        } else {
+            "guest"
+        },
+    );
+    let mut width = env_or("STATICA_REDROID_WIDTH", "1280");
+    let mut height = env_or("STATICA_REDROID_HEIGHT", "720");
+    let mut dpi = env_or("STATICA_REDROID_DPI", "240");
+    let mut fps = env_or("STATICA_REDROID_FPS", "60");
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--name" => name = next(rest, &mut i, "--name")?,
+            "--image" => image = Some(next(rest, &mut i, "--image")?),
+
+            "--gpu" => gpu = next(rest, &mut i, "--gpu")?,
+            "--width" => width = next(rest, &mut i, "--width")?,
+            "--height" => height = next(rest, &mut i, "--height")?,
+            "--dpi" => dpi = next(rest, &mut i, "--dpi")?,
+            "--fps" => fps = next(rest, &mut i, "--fps")?,
+            arg if arg.starts_with("--") => {
+                return Err(format!("redroid: unknown option {arg:?}"));
+            }
+            arg => {
+                if image.is_none() {
+                    image = Some(arg.to_string());
+                } else if port.is_none() {
+                    port = Some(arg.to_string());
+                } else {
+                    return Err(format!("redroid: unexpected argument {arg:?}"));
+                }
+            }
+        }
+        i += 1;
+    }
+    if name.is_empty()
+        || !name
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false)
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(format!("redroid: invalid --name {name:?}"));
+    }
+    if !matches!(gpu.as_str(), "host" | "guest") {
+        return Err("redroid: --gpu must be host or guest".into());
+    }
+    for (flag, value) in [
+        ("--width", &width),
+        ("--height", &height),
+        ("--dpi", &dpi),
+        ("--fps", &fps),
+    ] {
+        if value.parse::<u32>().map(|n| n == 0).unwrap_or(true) {
+            return Err(format!("redroid: {flag} must be a positive integer"));
+        }
+    }
+    let default_image = if adb::host_is_x86() {
+        "redroid/redroid:14.0.0-latest"
+    } else {
+        "redroid/redroid:14.0.0_arm64"
+    };
+    let image = image.unwrap_or_else(|| default_image.to_string());
+    let port = port.unwrap_or_else(|| env_or("STATICA_REDROID_PORT", "5555"));
+    let port_num: u16 = port
+        .parse()
+        .map_err(|_| format!("redroid: invalid port {port:?}"))?;
+    if port_num == 0 {
+        return Err("redroid: port must be 1-65535".into());
+    }
+    let data_dir = util::home()
+        .join(".statica/redroid")
+        .join(&name)
+        .join("data");
+
     match sub {
+        "check" => {
+            let docker = docker_ready();
+            let binder = binder_available();
+            let binfmt = binfmt_aarch64();
+            let host = adb::host_arch();
+            let human = format!(
+                "host: {host}\ndocker: {}\nbinderfs: {}\nbinfmt aarch64: {}\nname: {name}\ndefault image: {default_image}\ngpu: {gpu}\npersistent data: {}",
+                if docker.is_ok() { "ok" } else { "unavailable" },
+                if binder { "yes" } else { "no" },
+                if binfmt { "yes" } else { "no" },
+                data_dir.display(),
+            );
+            ctx.emit(
+                &human,
+                &format!(
+                    "{{\"host\":{},\"docker\":{},\"binderfs\":{},\"binfmt_aarch64\":{},\"image\":{},\"name\":{},\"gpu\":{},\"data\":{}}}",
+                    jstr(host),
+                    docker.is_ok(),
+                    binder,
+                    binfmt,
+                    jstr(default_image),
+                    jstr(&name),
+                    jstr(&gpu),
+                    jstr(&data_dir.display().to_string())
+                ),
+            );
+            docker?;
+            if !binder {
+                return Err("Redroid needs binderfs (`/dev/binderfs` or the binder kernel module); this host does not expose it".into());
+            }
+            if adb::host_is_x86() && !binfmt {
+                log("x86_64 host: the default Redroid image is native x86_64; arm64 APKs need an image with libndk/libhoudini or a physical arm64 phone");
+            }
+            Ok(())
+        }
         "up" => {
             docker_ready()?;
-            let image = args
-                .get(1)
-                .cloned()
-                .unwrap_or_else(|| "redroid/redroid:14.0.0_arm64".to_string());
-            let port = args.get(2).cloned().unwrap_or_else(|| "5555".to_string());
-            let _ = Command::new("docker").args(["rm", "-f", name]).output();
+            if image.contains("arm64") && adb::host_is_x86() && !binfmt_aarch64() {
+                return Err(
+                    "arm64 Redroid on an x86_64 host needs binfmt/qemu-aarch64 (install qemu-user-static and register binfmt); use the default x86_64 image otherwise".into(),
+                );
+            }
+            if !binder_available() {
+                return Err(
+                    "Redroid needs binderfs; enable the binder kernel module and mount binderfs, or attach a physical arm64 phone with `statica connect`".into(),
+                );
+            }
+            if gpu == "host" && !Path::new("/dev/dri").exists() {
+                log("warning: --gpu host requested but /dev/dri is missing; falling back to guest rendering");
+                gpu = "guest".to_string();
+            }
+            util::ensure_dir(&data_dir)?;
+            let _ = Command::new("docker").args(["rm", "-f", &name]).output();
+            let run = redroid_run_args(
+                &name, port_num, &image, &data_dir, &gpu, &width, &height, &dpi, &fps,
+            );
             let out = Command::new("docker")
-                .args([
-                    "run",
-                    "-d",
-                    "--privileged",
-                    "--name",
-                    name,
-                    "-p",
-                    &format!("{port}:5555"),
-                    &image,
-                    "androidboot.redroid_gpu_mode=guest",
-                ])
+                .args(&run)
                 .output()
                 .map_err(|e| format!("docker run: {e}"))?;
             if !out.status.success() {
@@ -3538,20 +4682,26 @@ pub fn redroid(ctx: &Ctx, args: &[String]) -> Result<(), String> {
             }
             std::thread::sleep(Duration::from_secs(3));
             let inspect = Command::new("docker")
-                .args(["inspect", "-f", "{{.State.Running}}", name])
+                .args(["inspect", "-f", "{{.State.Running}}", &name])
                 .output()
                 .map_err(|e| format!("docker inspect: {e}"))?;
             if !String::from_utf8_lossy(&inspect.stdout).trim().eq("true") {
                 let logs = Command::new("docker")
-                    .args(["logs", "--tail", "30", name])
+                    .args(["logs", "--tail", "30", &name])
                     .output()
-                    .map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+                    .map(|o| {
+                        format!(
+                            "{}{}",
+                            String::from_utf8_lossy(&o.stdout),
+                            String::from_utf8_lossy(&o.stderr)
+                        )
+                    })
                     .unwrap_or_default();
                 return Err(format!(
                     "container exited immediately (arm64 needs binfmt/qemu and binderfs):\n{logs}"
                 ));
             }
-            let target = format!("127.0.0.1:{port}");
+            let target = format!("127.0.0.1:{port_num}");
             let mut serial = None;
             for _ in 0..45 {
                 if let Ok(s) = adb::connect(&target) {
@@ -3569,19 +4719,31 @@ pub fn redroid(ctx: &Ctx, args: &[String]) -> Result<(), String> {
             })?;
             ctx.emit(
                 &serial,
-                &format!("{{\"serial\":{},\"redroid\":true,\"image\":{},\"port\":{}}}", jstr(&serial), jstr(&image), jstr(&port)),
+                &format!(
+                    "{{\"serial\":{},\"redroid\":true,\"name\":{},\"image\":{},\"port\":{},\"gpu\":{},\"data\":{}}}",
+                    jstr(&serial),
+                    jstr(&name),
+                    jstr(&image),
+                    jstr(&port),
+                    jstr(&gpu),
+                    jstr(&data_dir.display().to_string())
+                ),
             );
             Ok(())
         }
         "down" => {
             docker_ready()?;
             let out = Command::new("docker")
-                .args(["rm", "-f", name])
+                .args(["rm", "-f", &name])
                 .output()
                 .map_err(|e| format!("docker rm: {e}"))?;
+            let err = String::from_utf8_lossy(&out.stderr);
+            if !out.status.success() && !err.contains("No such container") {
+                return Err(format!("docker rm failed: {}", err.trim()));
+            }
             ctx.emit(
-                String::from_utf8_lossy(&out.stdout).trim(),
-                "{\"redroid\":\"down\"}",
+                &format!("redroid {name} down (data kept at {})", data_dir.display()),
+                &format!("{{\"redroid\":\"down\",\"name\":{},\"data\":{}}}", jstr(&name), jstr(&data_dir.display().to_string())),
             );
             Ok(())
         }
@@ -3592,10 +4754,10 @@ pub fn redroid(ctx: &Ctx, args: &[String]) -> Result<(), String> {
                 .output()
                 .map_err(|e| format!("docker ps: {e}"))?;
             let text = String::from_utf8_lossy(&out.stdout).to_string();
-            ctx.emit(&text, &format!("{{\"redroid\":{}}}", jstr(&text)));
+            ctx.emit(&text, &format!("{{\"redroid\":{},\"name\":{}}}", jstr(&text), jstr(&name)));
             Ok(())
         }
-        other => Err(format!("redroid: unknown {other:?} (up|down|status)")),
+        other => Err(format!("redroid: unknown {other:?} (up|down|status|check)")),
     }
 }
 
@@ -3619,6 +4781,17 @@ mod tests {
         assert_eq!(mine.len(), 1);
         assert!(mine[0].contains("intentional statica crash"));
         assert!(!mine[0].contains("RuntimeException: boom"));
+    }
+
+    #[test]
+    fn native_tombstone_keeps_full_backtrace() {
+        let mut log = String::from("Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR)\n");
+        for i in 0..400 {
+            log.push_str(&format!("    #{i:02} pc 0000000000000000  libBerryAPI.so (frame{i})\n"));
+        }
+        let blocks = crash_blocks(&log, "");
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].contains("frame399"), "long native stack was truncated");
     }
 
     #[test]
@@ -3763,6 +4936,47 @@ mod tests {
         assert!(script.contains("sendevent /dev/input/event2 1 330 0;"));
         assert!(script.contains("usleep 50000;"));
         assert!(script.matches("sendevent").count() > 20);
+    }
+
+    #[test]
+    fn redroid_run_args_keep_data_and_display_props() {
+        let args = redroid_run_args(
+            "demo",
+            5556,
+            "redroid/redroid:14.0.0-latest",
+            Path::new("/tmp/redroid-demo"),
+            "guest",
+            "800",
+            "600",
+            "200",
+            "30",
+        );
+        assert!(args.windows(2).any(|w| w[0] == "-v" && w[1] == "/tmp/redroid-demo:/data"));
+        assert!(args.windows(2).any(|w| w[0] == "-p" && w[1] == "5556:5555"));
+        assert!(args.iter().any(|a| a == "androidboot.redroid_width=800"));
+        assert!(args.iter().any(|a| a == "androidboot.redroid_fps=30"));
+        assert!(!args.iter().any(|a| a == "--device"));
+    }
+
+    #[test]
+    fn elf_machine_and_abi_names() {
+        assert_eq!(abi_for_machine(0xb7), Some("arm64-v8a"));
+        assert_eq!(abi_for_machine(0x3e), Some("x86_64"));
+        assert_eq!(abi_for_machine(0x28), Some("armeabi-v7a"));
+        assert_eq!(abi_for_machine(0x03), Some("x86"));
+        assert_eq!(abi_for_machine(0x99), None);
+        let path = std::env::temp_dir().join(format!("statica-elf-{}", std::process::id()));
+        let mut bytes = vec![0u8; 64];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2;
+        bytes[5] = 1;
+        bytes[18] = 0xb7;
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(elf_machine(&path), Some(0xb7));
+        bytes[18] = 0x3e;
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(elf_machine(&path), Some(0x3e));
+        fs::remove_file(&path).ok();
     }
 
     #[test]

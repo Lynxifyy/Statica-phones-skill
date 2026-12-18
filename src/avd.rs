@@ -90,14 +90,19 @@ impl Guest {
         format!("emulator-{}", self.port)
     }
 
-    fn avd_home(&self) -> PathBuf {
-        util::home().join(".android/avd")
-    }
-
     pub fn snapshot_dir(&self) -> PathBuf {
-        self.avd_home()
+        avd_home()
             .join(format!("{}.avd/snapshots/{}", self.name(), SNAPSHOT_NAME))
     }
+}
+
+/// Where AVDs live. Put this on ext4 (e.g. `STATICA_AVD_HOME=/workspace/.android-avd`)
+/// when the home directory is overlayfs, so quick-boot snapshots work.
+pub fn avd_home() -> PathBuf {
+    std::env::var_os("STATICA_AVD_HOME")
+        .or_else(|| std::env::var_os("ANDROID_AVD_HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| util::home().join(".android/avd"))
 }
 
 pub fn emulator_bin() -> PathBuf {
@@ -105,10 +110,7 @@ pub fn emulator_bin() -> PathBuf {
 }
 
 pub fn avd_exists(name: &str) -> bool {
-    util::home()
-        .join(".android/avd")
-        .join(format!("{name}.ini"))
-        .is_file()
+    avd_home().join(format!("{name}.ini")).is_file()
 }
 
 /// avdmanager writes `hw.gpu.enabled=no`, which makes the emulator ignore
@@ -116,9 +118,7 @@ pub fn avd_exists(name: &str) -> bool {
 /// composites a black framebuffer. Force host-side SwiftShader and apply the
 /// requested camera/storage profile.
 pub fn ensure_config(g: &Guest) -> Result<(), String> {
-    let cfg = util::home()
-        .join(".android/avd")
-        .join(format!("{}.avd/config.ini", g.name()));
+    let cfg = avd_home().join(format!("{}.avd/config.ini", g.name()));
     let body = std::fs::read_to_string(&cfg).map_err(|e| format!("read {}: {e}", cfg.display()))?;
     let managed = [
         "hw.gpu.enabled",
@@ -171,6 +171,7 @@ pub fn ensure_avd(g: &Guest) -> Result<(), String> {
     let mut child = Command::new(&avdmanager)
         .args(["create", "avd", "-n", &g.name(), "-k", &image, "-d", &g.device, "--force"])
         .env("JAVA_HOME", &java)
+        .env("ANDROID_AVD_HOME", avd_home())
         .env("PATH", path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -194,9 +195,7 @@ pub fn ensure_avd(g: &Guest) -> Result<(), String> {
 
 /// Read the guest ABI recorded in an AVD's config (for doctor warnings).
 pub fn avd_abi(name: &str) -> Option<String> {
-    let cfg = util::home()
-        .join(".android/avd")
-        .join(format!("{name}.avd/config.ini"));
+    let cfg = avd_home().join(format!("{name}.avd/config.ini"));
     let body = std::fs::read_to_string(cfg).ok()?;
     body.lines().find_map(|l| {
         let (k, v) = l.split_once('=')?;
@@ -281,6 +280,7 @@ pub fn launch(
     c.env("ANDROID_I_WANT_MY_TCG", "yes")
         .env("ANDROID_HOME", util::sdk_root())
         .env("ANDROID_SDK_ROOT", util::sdk_root())
+        .env("ANDROID_AVD_HOME", avd_home())
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);
@@ -331,12 +331,13 @@ pub fn launch(
 /// One adb round-trip: unlocking, animations off, dialogs suppressed.
 /// Also joins the emulated `AndroidWifi` network (every image, not just default),
 /// so `net`/download paths work on google_atd/aosp_atd too.
-pub fn configure(adb: &Adb) {
+pub fn configure(adb: &Adb, bluetooth: bool) {
     let _ = adb.sh(
         "input keyevent 224; \
          wm dismiss-keyguard; \
          svc power stayon true; \
          input keyevent 82; \
+         input keyevent 3; \
          settings put global window_animation_scale 0; \
          settings put global transition_animation_scale 0; \
          settings put global animator_duration_scale 0; \
@@ -344,6 +345,11 @@ pub fn configure(adb: &Adb) {
          settings put system screen_off_timeout 2147483647; \
          am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1",
     );
+    if !bluetooth {
+        // The emulated BT stack SIGABRTs under TCG (bt_stack_manage); keep it off
+        // unless the test explicitly needs Bluetooth.
+        let _ = adb.sh("timeout 10 svc bluetooth disable >/dev/null 2>&1; true");
+    }
     connect_wifi(adb);
 }
 

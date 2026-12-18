@@ -110,7 +110,8 @@ uniform. It keeps going after a launch failure so the crash evidence still lands
 
 | Command | Purpose |
 | --- | --- |
-| `up [--api N] [--image default\|aosp_atd\|google_atd\|google_apis\|google_apis_playstore] [--abi A] [--device PROFILE] [--gpu MODE] [--audio] [--camera-back M] [--camera-front M] [--storage MB] [--writable-system] [--port P] [--memory MB] [--cores N] [--timeout S] [--snapshot] [--wipe]` | Boot or reuse a device; prints serial |
+| `up [--api N] [--image default\|aosp_atd\|google_atd\|google_apis\|google_apis_playstore] [--abi A] [--device PROFILE] [--gpu MODE] [--audio] [--camera-back M] [--camera-front M] [--storage MB] [--writable-system] [--bluetooth] [--port P] [--memory MB] [--cores N] [--timeout S] [--snapshot\|--fast] [--wipe]` | Boot or reuse a device; prints serial |
+| `snapshot list\|save\|load\|delete [NAME]` / `down --save` | Quick-boot snapshots (ext4 AVD home) |
 | `connect HOST[:PORT]` / `disconnect [SERIAL]` | Attach a physical phone or Redroid/Waydroid container |
 | `down [--all]` | Stop device(s) |
 | `wait [--timeout S]` | Block until boot completes |
@@ -118,7 +119,7 @@ uniform. It keeps going after a launch failure so the crash evidence still lands
 | `doctor` | SDK, adb, emulator, JDK, host arch, ABI warnings, AVD checks |
 | `avds` | List AVDs |
 | `preflight <apk>` | Package/minSdk/ABI checks before install |
-| `install [--pkg P] <apk\|.apks\|.xapk\|.obb\|.mcpack\|dir>...` | Apps, split bundles, OBB data, Minecraft packs |
+| `install [--pkg P] [--abi A] <apk\|.apks\|.xapk\|.obb\|.mcpack\|dir>...` | Apps, split bundles, OBB data, Minecraft packs; `--abi arm64-v8a` on the Play image |
 | `uninstall <pkg>` / `clear <pkg>` | Remove an app / wipe its data |
 | `launch <pkg> [--timeout S]` / `stop <pkg>` | Start / force-stop |
 | `intent -a A [-d URI] [-t MIME] [-n PKG/ACT] [--es K V]...` | Deep links and typed intent extras |
@@ -133,7 +134,7 @@ uniform. It keeps going after a launch failure so the crash evidence still lands
 | `wait-text TEXT [--timeout S]` | Wait for text to appear |
 | `dismiss` | Close "isn't responding" dialogs |
 | `logs [--crash] [--pkg P] [--follow] [--since T] [--level E\|W\|I\|D] [--tag T]... [--engine E] [--clear]` | logcat snapshot or live filtered stream |
-| `shell [-t] [cmd...]` / `run-bin FILE [args...] [--timeout S]` | One-shot shell, interactive PTY, native binary |
+| `shell [-t] [--cwd DIR] [--env K=V]... [--session NAME] [cmd...]` / `shell --session NAME --stop` / `run-bin FILE [args...] [--timeout S]` | One-shot shell (JSON exit/stdout/stderr), persistent session (cwd/env/jobs survive calls), interactive PTY, native binary (ELF ABI preflight) |
 | `instrument COMPONENT [--es K V]...` | `am instrument -w` (JUnit/Espresso/UIAutomator) |
 | `caps` / `profile <pkg>` | GLES/Vulkan/ABI/native bridge/display / meminfo + gfxinfo |
 | `forward LOCAL REMOTE` / `reverse REMOTE LOCAL` | adb port forwarding |
@@ -144,10 +145,14 @@ uniform. It keeps going after a launch failure so the crash evidence still lands
 | `sms NUMBER TEXT` / `call NUMBER` / `airplane on\|off` / `battery LEVEL` / `rotate MODE` / `anim on\|off` | Telephony and system state |
 | `wait-pkg PACKAGE [--timeout S]` | Wait for a companion launcher to spawn the game |
 | `setting get\|put\|delete <ns> KEY [VALUE]` | Dark mode, locale, font scale, animations |
-| `notifications` / `windows` / `clipboard get\|set TEXT` | Shade, focus/overlays, clipboard |
+| `notifications` / `windows` / `clipboard get\|set TEXT` | Shade, focus/overlays, clipboard (errors honestly when the image has no shell clipboard) |
+| `gms` / `play [PKG]` / `camera` | Play services status, open Store, host/guest cameras |
 | `pull <remote> <local>` / `push <local> <remote>` | File transfer |
-| `scrcpy [--install] [args...]` | Low-latency mirroring; `--install` fetches Linux x86_64 |
-| `redroid up\|down\|status [IMAGE] [PORT]` | arm64 Redroid container over Docker/adb |
+| `scrcpy [--install] [args...]` | Mirroring/recording; `--install` fetches Linux x86_64; `--no-window --record out.mp4` for headless |
+| `sync LOCAL REMOTE [--watch] [--interval S]` | Push now, then changed files on a timer; shared-folder loop for games/scripts |
+| `keymap FILE [--press KEY\|--list]` | Keyboard-to-touch bindings (`tap/longpress/swipe/key/text`, `%` coordinates) |
+| `pool up N\|down\|status [--base-port P] [--allow-slow]` | Multi-emulator orchestration; one TCG guest at a time unless forced |
+| `redroid up\|down\|status\|check [IMAGE] [PORT]` | Redroid over Docker/adb; `--name NAME --gpu host\|guest --width N --height N --dpi N --fps N`; persistent `/data` |
 | `inputs` / `trace [--seconds N] [cats...]` | Input devices + MT caps / atrace capture |
 | `simpleperf <pkg> [--seconds N]` / `strace <pkg> [--seconds N]` | Native CPU profile / syscall trace |
 | `smoke --apk F [--apk F2] [--split-dir D] [--pkg P] [--out D] [--dwell S] [--launch-timeout S] [--ui-timeout S] [--action CMD]...` | Evidence gate |
@@ -208,32 +213,45 @@ claim of one as false for this environment. `statica bench` reproduces these num
   `hw.gpu.mode = swiftshader_indirect` before launching. If an AVD was ever booted with GPU
   disabled, its userdata stays in software mode: boot once with `up --wipe` (or
   `phone.sh up --cold`) to re-initialise it. `statica display` tells you whether the screen renders.
-- **No snapshots on overlayfs.** Quick-boot needs an ext4 backing store; `up --snapshot` now
-  detects overlayfs/aufs, logs the reason, and cold boots instead of failing. Snapshots are opt-in
-  and are not used by default, because a failed load silently costs a full boot plus a save.
+- **Snapshots need ext4 and may load black.** `up --fast` loads `statica`, `down --save` saves it;
+  a warm boot measured 226 s vs 559 s cold. If the snapshot comes up uniform (SwiftShader), `up`
+  deletes it and cold boots, so a black screen is never left behind. On overlayfs/aufs snapshots are
+  skipped; set `STATICA_AVD_HOME` to an ext4 path.
 - **System ANRs are normal while the guest is busy.** `up` sets `hide_error_dialogs=1`, closes
   system dialogs, and `launch` taps "Wait" when a "System UI isn't responding" window holds focus.
   `statica dismiss` does the same on demand.
 - **Disk.** One image plus userdata is roughly 2–4 GB. Check `df -h` before adding API levels;
   remove stale AVDs with `avdmanager delete avd -n <name>`.
-- **No Play Store login, no real telephony/SMS/camera.** Emulated GPS and network shaping are
-  available (`geo`, `net`); do not claim hardware-specific behaviour was tested.
+- **Play image is heavy but unlocks GMS and arm64 translation.** `--image google_apis_playstore`
+  exposes `abilist x86_64,arm64-v8a` and `libndk_translation.so`; `gms` reports Play services and
+  `play` opens the Store, but sign-in is manual. `install --abi arm64-v8a` runs arm64 apps through
+  translation (slow under TCG; KVM/real hardware for games). The image boots in ~15 min here and
+  can ANR under TCG; use `default` for ordinary app tests.
+- **No real telephony/SMS/camera/NFC.** Emulated GPS and network shaping are available (`geo`,
+  `net`); `camera` shows host webcams and guest IDs; use `--camera-back virtualscene` or `webcam0`.
+- **Bluetooth is off by default** because the emulated BT stack SIGABRTs under TCG; `--bluetooth`
+  opts in. **Clipboard** has no shell implementation on API 35 AOSP; the CLI returns an error.
 
 ## Verification status
 
-Verified end to end on API 35 `default` x86_64 in this container:
+Verified end to end on API 35 in this container:
 
-- `up` cold boot 250–420 s; `display` reports `live=true`; screenshot shows the launcher.
-- `preflight` on the fixture APKs reports `minSdk 24`, `targetSdk 35`, no native ABIs, launcher
-  activity resolved.
-- `install` + `launch` + `tap-text "Tap me"` + `ui` shows `taps: 1` (input reaches the app).
-- `smoke --apk hello.apk` → `result: PASS` (pid alive, 4 frames, display live, 0 crash blocks).
-- `smoke --apk crash.apk` → `result: FAIL` with the `FATAL EXCEPTION` block in `report.md`; exit
-  code 1.
-- `record`, `push`/`pull`, `shell`, `geo`, `net`, `health`, `logs --crash`, `dismiss` all exercised.
+- `default` x86_64: cold boot 559 s; a snapshot load took 226 s but the SwiftShader framebuffer was
+  black. `up --fast` now waits for a frame, deletes a black snapshot, and falls back to a cold boot;
+  the fallback path is implemented but was not observed end-to-end in this run.
+- `smoke --apk hello.apk` → PASS (pid, frames, live display, 0 crash blocks); `smoke --apk crash.apk`
+  → FAIL with `FATAL EXCEPTION`, exit 1; two separate `--apk` inputs install as separate packages.
+- `gesture pinch` (auto-roots), `strace` on an active process, `simpleperf` (system binary, auto-root),
+  `forward`/`reverse`, `shell -t`, `shell --session`, `run-bin`, `sync`, `keymap`, `pool`, `wait-pkg`, `anim`, `appops`, `intent`, `broadcast`,
+  `notifications`, `snapshot save/list`, `scrcpy --install` + connection all exercised.
+- `google_apis_playstore` x86_64: `gms` reports Play services/Store present; `play` starts the
+  Store; `caps` shows `abilist x86_64,arm64-v8a` and `native_bridge libndk_translation.so (exec=1)`;
+  Termux forced with `install --abi arm64-v8a` reports `primaryCpuAbi=arm64-v8a` and its process
+  runs, but the Play image ANRs under TCG.
+- `redroid check` correctly reports this host lacks binderfs (and binfmt for arm64).
 
-Not verified, and not claimed: iOS, Play Store sign-in, hardware sensors, snapshot quick-boot,
-`aosp_atd` rendering.
+Not verified, and not claimed: iOS, automated Play Store sign-in, Minecraft Bedrock itself (no
+licensed APK), hardware NFC/camera capture, `aosp_atd` rendering.
 
 ## Additional resources
 

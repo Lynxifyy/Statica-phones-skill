@@ -13,12 +13,13 @@ the original bash implementation (fallback, and a readable reference for the raw
 
 | Command | Purpose |
 | --- | --- |
-| `statica up` | Boot or reuse a headless device; `--image`, `--device`, `--gpu`, `--audio`, `--camera-*`, `--storage`, `--writable-system` |
+| `statica up` | Boot or reuse a headless device; `--image`, `--device`, `--gpu`, `--audio`, `--camera-*`, `--storage`, `--writable-system`, `--bluetooth`, `--fast` |
+| `statica snapshot list\|save\|load\|delete [NAME]` | Quick-boot snapshots; `down --save` saves one before stopping |
 | `statica connect HOST[:PORT]` | Attach a physical arm64 phone or Redroid/Waydroid container; use its serial with `--serial` |
-| `statica redroid up\|down\|status` | Run an arm64 Redroid container when Docker is available |
+| `statica redroid up\|down\|status\|check` | Persistent Redroid container (x86_64 or arm64); `--name`, `--gpu`, `--width/--height/--dpi/--fps`; data under `~/.statica/redroid/<name>/data` |
 | `statica status` / `doctor` | Devices and versions / host readiness, arch-vs-ABI warnings |
 | `statica preflight app.apk` | minSdk, targetSdk, ABI and launcher checks before install |
-| `statica install app.apk` | APKs, split dirs, `.apks`/`.xapk` bundles, `.obb`, and `.mcpack`/`.mcworld`/`.mcaddon` |
+| `statica install app.apk` | APKs, split dirs, `.apks`/`.xapk` bundles, `.obb`, and `.mcpack`/`.mcworld`/`.mcaddon`; `--abi arm64-v8a` forces a translated ABI on the Play image |
 | `statica launch <package>` | Start the launcher activity and wait for it to be resumed |
 | `statica intent -a ACTION [-d URI] [-n PKG/ACT] [--es K V]` | Deep links, file/MIME intents, typed extras |
 | `statica grant/revoke` / `appops` / `accessibility` / `whitelist` | Runtime permissions, app-ops (overlay, all-files), accessibility services, Doze |
@@ -26,18 +27,22 @@ the original bash implementation (fallback, and a readable reference for the raw
 | `statica display` | Framebuffer size and whether it is actually rendering |
 | `statica ui` / `tap-text` / `wait-text` | Nested accessibility tree (all attributes), tap by label, wait for text |
 | `statica tap/swipe/text/key` / `gesture` | Coordinates, keys, long-press/double-tap/drag/scroll/pinch; `sendevent` replays raw multi-touch |
+| `statica keymap FILE --press KEY` | BlueStacks-style keyboard-to-touch bindings (`tap`, `longpress`, `swipe`, `key`, `text`); coordinates accept `%` of the current display |
 | `statica logs [--crash] [--pkg P] [--follow] [--level E] [--tag T] [--since T]` | logcat snapshots or a live filtered stream |
-| `statica shell -t` / `run-bin F` | Interactive PTY / execute a pushed native binary |
+| `statica shell -t` / `shell --session NAME CMD` / `run-bin F` | Interactive PTY / persistent shell (cwd, exported env and background jobs survive separate calls) / execute a pushed native binary; `shell` accepts `--cwd`, repeatable `--env K=V` and returns JSON exit/stdout/stderr; `run-bin` checks ELF ABI and `--json` captures output |
 | `statica inputs` / `trace` | Input devices and multitouch caps / `atrace` capture |
 | `statica instrument COMPONENT` | `am instrument -w` for JUnit/Espresso/UIAutomator suites |
 | `statica caps` / `profile <pkg>` | GLES/Vulkan/ABI/native-bridge/display / meminfo + gfxinfo |
-| `statica scrcpy --install` | Fetch the official Linux x86_64 scrcpy, then mirror |
+| `statica scrcpy --install` | Fetch the official Linux x86_64 scrcpy; mirror or record headless with `--no-window --record` |
 | `statica simpleperf <pkg>` / `strace <pkg>` | Native CPU profile / syscall trace (guest binaries required) |
 | `statica forward` / `reverse` | adb port forwarding for dev servers, MCP bridges, bundlers |
+| `statica sync LOCAL REMOTE [--watch]` | Push a file/dir now, then re-push changed files on a timer (shared-folder workflow) |
+| `statica pool up N\|down\|status` | Orchestrate several emulator ports; refuses >1 TCG guest without `--allow-slow` (KVM recommended) |
 | `statica sensor` / `sms` / `call` / `airplane` / `battery` / `rotate` / `anim` | Sensors, fingerprint, telephony, system state |
 | `statica wait-pkg <pkg>` | Wait for a companion launcher to start its game process |
 | `statica setting get\|put\|delete <ns> KEY [V]` | Dark mode, locale, font scale, animation speed |
-| `statica notifications` / `windows` / `clipboard` | Notification shade, window/surface focus, clipboard |
+| `statica notifications` / `windows` / `clipboard` | Notification shade, window/surface focus, clipboard (API 35 AOSP has no shell clipboard command; the CLI says so instead of pretending) |
+| `statica gms` / `play [PKG]` / `camera` | Play services status, open Play Store, host webcams + guest camera IDs |
 | `statica health` / `record` / `geo` / `net` | Battery, memory, disk / screen recording / GPS / network shaping |
 | `statica smoke --apk F [--apk F2] [--split-dir D]` | Full gate: install → launch → screenshot → UI → logcat |
 | `statica down [--all]` | Stop the device(s) |
@@ -115,7 +120,7 @@ silently.
 
 ## How it works
 
-- QEMU with `-accel off` (TCG), `-no-window`, `-no-snapshot`, SwiftShader rendering.
+- QEMU with `-accel off` (TCG), `-no-window`, SwiftShader rendering; `-no-snapshot` unless `--fast`.
 - AVDs are created on demand as `statica-api<API>-<image>-<abi>` and reused across runs; the data
   partition persists, so only the first boot pays dex compilation.
 - The AVD's `config.ini` is rewritten to `hw.gpu.enabled=yes` / `hw.gpu.mode=swiftshader_indirect`
@@ -125,8 +130,11 @@ silently.
   `hide_error_dialogs=1`, closes system dialogs, checks the framebuffer is not uniform, and
   `launch` taps "Wait" if a "System UI isn't responding" dialog holds focus.
 - State (pids, logs) lives in `$STATICA_STATE` (default `$HOME/.statica/run`).
-- Quick-boot snapshots are opt-in (`up --snapshot`); overlayfs/aufs is detected and skipped: the emulator logs
-  `Length mismatch ... device 'ram'` and cold boots.
+- Quick-boot snapshots are opt-in (`up --fast`); on ext4 a warm boot measured 226 s vs 559 s cold,
+  but SwiftShader snapshots can load black on this host. `up --fast` detects a uniform framebuffer,
+  deletes the bad snapshot, and falls back to a cold boot instead of leaving a black screen.
+  `down --save` (or `snapshot save`) writes a snapshot explicitly; overlayfs/aufs is skipped with a
+  warning.
 
 ## Web control plane + showcase site
 
@@ -141,10 +149,10 @@ python3 server.py --port 12000     # then open http://localhost:12000
 | --- | --- |
 | `/` (site) | Marketing/showcase page with a terminal theme, live stats, and real framebuffer captures of a real app running on the emulated phone and tablet |
 | `dashboard.html` | Device grid: create, activate ("cold-boot now"), stop, wipe; live CPU/RAM tracking; live framebuffer per running device |
-| `console.html` | Browser console: **auto-opens a running device**; if none is running it shows the setup screen with one-click `ACTIVATE + STREAM`. Real-time framebuffer, click-to-tap, HOME/BACK/RECENTS keys, live logcat overlay, install-APK / launch boxes, device picker, in-page **REC (screenrecord)**, and **game settings** (RES 720p/FHD, FPS caps) |
-| `/api/devices` | Registry REST: create/activate/deactivate/wipe, plus `shot` (PNG frame), `stream.mjpg` (MJPEG feed), `logcat.lines`, `logcat.clear`, `ui`, `tap`, `record`, `perf`; clips download from `/rec/<id>-rec.mp4` |
+| `console.html` | Browser console: **auto-opens a running device**; if none is running it shows the setup screen with one-click `ACTIVATE + STREAM`. Real-time framebuffer, click-to-tap, HOME/BACK/RECENTS keys, live logcat overlay, install-APK / launch boxes, device picker, in-page **REC (screenrecord)**, **game settings** (RES 720p/FHD, FPS caps), and an **interactive WebSocket PTY** (cwd/jobs survive the page) |
+| `/api/devices` | Registry REST: create/activate/deactivate/wipe, plus `shot` (PNG frame), `stream.mjpg` (true JPEG MJPEG when Pillow is installed, PNG parts otherwise), `pty` (WebSocket bridge to a real `adb shell -t`), `logcat.lines`, `logcat.clear`, `ui`, `tap`, `record`, `perf`; clips download from `/rec/<id>-rec.mp4` |
 
-API responses are JSON; frames are real PNGs pulled from each guest's framebuffer (`screencap -p`);
+API responses are JSON; frames are real captures pulled from each guest's framebuffer (`screencap -p`; JPEG conversion uses optional Pillow);
 usage rows show the host time the device burned. The showcase site ships with real captures
 (`web/site/bo-phone-frame.png`, `web/site/bo-tablet-frame.png`) taken from the Bedrock Offset
 Extractor APK (com.chimerateam.offsetextractor) actually running on each AVD.
@@ -175,7 +183,8 @@ partition warm, and running one device at a time. New levers for speed:
 - `statica game res low` or the console's **RES 720p** — halves/de-quarters the surface the guest
   has to composite, the biggest TCG win after boot.
 - `statica up --fast` / `statica setup --fast` resume a saved quick-boot snapshot when the
-  filesystem allows it, turning a ~7 min cold boot into seconds after the first boot.
+  filesystem allows it; measured 226 s warm vs 559 s cold. If the snapshot loads black (SwiftShader),
+  `up` falls back to a cold boot and removes the snapshot rather than showing a black screen.
 - `statica logs --engine` and console **FPS** caps target the exact engine lines and cap rendering.
 
 A "500ms boot" needs KVM or cloud hardware — on this host it is **not physically reachable**, and
@@ -196,12 +205,29 @@ The static marketing site (`web/site/`) is published to
 
 ## Limitations
 
-- `redroid up` needs Docker, binderfs, and (for arm64 on x86_64) binfmt/qemu.
-- No Play Store login. Telephony/SMS, sensors, fingerprint, and battery state are emulated;
-  there is no real radio, NFC, or camera capture (a host webcam can back `--camera-back`).
-- arm64 guests cannot boot under the SDK emulator on an x86_64 host. `up --abi arm64-v8a`
-  fails fast; use `statica connect` to a physical phone or `statica redroid up` (Docker + binfmt).
-- Quick-boot is skipped automatically on overlayfs/aufs; no `/dev/kvm`, so boot stays in the minutes.
+- `redroid check` preflights Docker, binderfs and (for arm64 on x86_64) binfmt/qemu. `redroid up`
+  fails with the exact missing prerequisite instead of a container that exits. It keeps `/data` in
+  `~/.statica/redroid/<name>/data` across `down`/`up`, and accepts `--name`, `--gpu host|guest`,
+  `--width`, `--height`, `--dpi`, `--fps`. A host without binderfs (this container) cannot run
+  Redroid; use `statica connect` to a phone.
+- No automated Play Store login. Boot `--image google_apis_playstore` for Play services and the
+  Store, then sign in manually; `statica gms` reports what is installed and `statica play [PKG]`
+  opens the Store. That image also exposes `abilist x86_64,arm64-v8a` with
+  `libndk_translation.so`; arm64 APKs install with `statica install --abi arm64-v8a` and run
+  translated. Translation is correct but slow under TCG; KVM or a real arm64 phone is required
+  for interactive 3D games.
+- Telephony/SMS, sensors, fingerprint and battery state are emulated; there is no real radio, NFC,
+  or camera capture. `statica camera` lists host webcams and guest camera IDs; use
+  `--camera-back virtualscene` for a synthetic scene or `webcam0` when the host exposes `/dev/video*`.
+- Quick-boot snapshots work on ext4: measured warm boot 248 s vs 559 s cold on this host. On
+  overlayfs/aufs `doctor` warns and snapshots are skipped; set `STATICA_AVD_HOME` to an ext4 path.
+  No `/dev/kvm`, so boots and frames still take minutes.
+- Bluetooth is disabled after boot by default because the emulated BT stack SIGABRTs under TCG;
+  pass `--bluetooth` when the app under test needs it.
+- `clipboard get/set` needs a shell clipboard command, which API 35 AOSP does not ship; the
+  commands return an explicit error instead of a false success. Use an app-side helper if needed.
+- scrcpy connects and records (`--no-window --record out.mp4`), but a CPU-only guest encodes far
+  slower than real time, so recordings may be short or empty; use it for control, not benchmarking.
 - GPU results are SwiftShader; not representative for games or benchmarks.
 - Changing display resolution (`game res`, console RES) restarts the guest UI and occasionally
   trips the emulated Bluetooth stack into a native crash loop (SIGABRT in `bt_stack_manage`) that

@@ -58,16 +58,21 @@ USAGE
   statica [--json] [--serial S | --port N] <command> [args]
 
 DEVICE
+  snapshot list|save|load|delete [NAME]   quick-boot snapshots (ext4 AVD home)
   up [--api N] [--image default|aosp_atd|google_atd|google_apis|google_apis_playstore]
      [--abi x86_64|arm64-v8a] [--device PROFILE] [--gpu MODE] [--audio]
      [--camera-back none|emulated|webcam0] [--camera-front ...] [--storage MB]
-     [--writable-system] [--port P] [--memory MB] [--cores N] [--timeout S]
+     [--writable-system] [--bluetooth] [--port P] [--memory MB] [--cores N] [--timeout S]
      [--snapshot|--fast] [--wipe]
   setup [--fast]                one-shot bring-up
   connect HOST[:PORT]           attach to a physical phone or Redroid/Waydroid
-  redroid up|down|status [IMAGE] [PORT]   run an arm64 Redroid container
+  redroid up|down|status|check [IMAGE] [PORT]
+           [--name NAME] [--gpu host|guest] [--width N] [--height N] [--dpi N] [--fps N]
+                                       persistent Redroid container (x86_64 or arm64)
   disconnect [SERIAL]           detach an adb-connect target
-  down [--all]                  stop the device(s)
+  down [--all] [--save]                  stop the device(s)
+  pool up N|down|status [--base-port P] [--allow-slow]
+                                      orchestrate multiple emulators (KVM recommended)
   wait [--timeout S]            block until boot completes
   status                        devices with android/api/abi/boot state
   doctor                        host, SDK, arch/ABI and AVD readiness
@@ -108,10 +113,14 @@ INPUT
   gesture long-press X Y [ms] | double-tap X Y | drag X1 Y1 X2 Y2 [ms]
           scroll up|down|left|right [px] | pinch in|out [cx cy] [spread] [ms]
   sendevent FILE                replay raw sendevent lines (multi-touch)
+  keymap FILE [--press KEY|--list]   tap/swipe/key/text bindings; % coordinates
 
 TERMINAL
-  shell [-t|--interactive] [cmd...]   one-shot or persistent PTY
-  run-bin FILE [args...] [--timeout S]   push+chmod+execute in /data/local/tmp
+  root | unroot                 restart adbd as root / back to shell
+  shell [-t|--interactive] [--cwd DIR] [--env K=V]... [--session NAME] [cmd...]
+                                      one-shot, persistent session command, or interactive PTY
+  shell --session NAME --stop         stop a persistent shell session
+  run-bin FILE [args...] [--timeout S]   push+chmod+execute; checks ELF ABI, --json captures output
   instrument COMPONENT [--es K V]...     am instrument -w (JUnit/Espresso)
   caps | profile <package>               GLES/Vulkan/ABI/display | meminfo+gfxinfo
   forward LOCAL REMOTE | reverse REMOTE LOCAL   adb port forwarding
@@ -124,6 +133,8 @@ GAME
   game status
 
 SENSORS / TELEPHONY
+  camera                        host webcams + guest camera IDs
+  gms | play [PACKAGE]          Play services status / open Play Store
   sensor <name> <v...> | sensor finger <id>|remove
   sms <number> <text> | call <number> | call end [number]
   airplane on|off | battery <level> [charging|discharging|full] | battery reset
@@ -139,6 +150,7 @@ EVIDENCE
 DEVICE CONTROL
   geo LAT LON | net [proxy HOST:PORT|off|status | delay/speed/status ...]
   pull <remote> <local> | push <local> <remote>
+  sync <local> <remote> [--watch] [--interval S]   push now, then changed files on a timer
   scrcpy [--install] [args...]  low-latency mirroring; --install fetches Linux x86_64
   inputs                        input devices and multitouch capabilities
   trace [--seconds N] [cats...] atrace capture (gfx/view/wm/am by default)
@@ -163,11 +175,13 @@ fn main() {
     };
     let ctx = Ctx { serial, port, json };
 
-    if take_flag(&mut args, "-h") || take_flag(&mut args, "--help") || args.is_empty() {
+    if args.is_empty()
+        || matches!(args.first().map(|s| s.as_str()), Some("-h") | Some("--help"))
+    {
         print!("{}", usage());
         exit(0);
     }
-    if take_flag(&mut args, "-V") || take_flag(&mut args, "--version") {
+    if matches!(args.first().map(|s| s.as_str()), Some("-V") | Some("--version")) {
         println!("statica {VERSION}");
         exit(0);
     }
@@ -185,6 +199,11 @@ fn main() {
 
 fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
     match command {
+        "__session" => {
+            let name = args.first().ok_or("__session needs a name")?;
+            let serial = args.get(1).ok_or("__session needs a serial")?;
+            cmd::session_daemon(name, serial)
+        }
         "up" => {
             let api = take_value(&mut args, "--api").and_then(|v| v.parse().ok());
             let image = take_value(&mut args, "--image");
@@ -237,6 +256,7 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
                         .unwrap_or_else(|| "none".to_string()),
                     storage_mb: take_value(&mut args, "--storage").and_then(|v| v.parse().ok()),
                     writable_system: take_flag(&mut args, "--writable-system"),
+                    bluetooth: take_flag(&mut args, "--bluetooth"),
                 },
             )
         }
@@ -244,7 +264,61 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             let fast = take_flag(&mut args, "--fast");
             cmd::setup(ctx, fast)
         }
-        "down" => cmd::down(ctx, take_flag(&mut args, "--all")),
+        "pool" => {
+            let allow_slow = take_flag(&mut args, "--allow-slow");
+            let count = take_value(&mut args, "--count")
+                .and_then(|v| v.parse().ok())
+                .or_else(|| positional(&args).get(1).and_then(|v| v.parse().ok()))
+                .unwrap_or(1);
+            let base_port = take_value(&mut args, "--base-port")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(avd::DEFAULT_PORT);
+            let sub = positional(&args)
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "status".into());
+            let api = take_value(&mut args, "--api").and_then(|v| v.parse().ok());
+            let image = take_value(&mut args, "--image");
+            let abi = take_value(&mut args, "--abi");
+            let memory = take_value(&mut args, "--memory")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2048);
+            let cores = take_value(&mut args, "--cores")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2);
+            let timeout = take_value(&mut args, "--timeout")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1800);
+            let opts = cmd::UpOpts {
+                api,
+                image,
+                abi,
+                port: None,
+                memory,
+                cores,
+                timeout,
+                snapshot: false,
+                wipe: false,
+                device: take_value(&mut args, "--device")
+                    .unwrap_or_else(|| avd::DEFAULT_DEVICE.to_string()),
+                gpu: take_value(&mut args, "--gpu")
+                    .unwrap_or_else(|| avd::DEFAULT_GPU.to_string()),
+                audio: take_flag(&mut args, "--audio"),
+                camera_back: take_value(&mut args, "--camera-back")
+                    .unwrap_or_else(|| "none".to_string()),
+                camera_front: take_value(&mut args, "--camera-front")
+                    .unwrap_or_else(|| "none".to_string()),
+                storage_mb: take_value(&mut args, "--storage").and_then(|v| v.parse().ok()),
+                writable_system: take_flag(&mut args, "--writable-system"),
+                bluetooth: take_flag(&mut args, "--bluetooth"),
+            };
+            cmd::pool(ctx, &sub, count, base_port, &opts, allow_slow)
+        }
+        "down" => {
+            let all = take_flag(&mut args, "--all");
+            let save = take_flag(&mut args, "--save");
+            cmd::down(ctx, all, save)
+        }
         "wait" => {
             let timeout = take_value(&mut args, "--timeout")
                 .and_then(|v| v.parse().ok())
@@ -255,17 +329,24 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             println!("statica {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        "snapshot" => {
+            let p = positional(&args);
+            let action = p.first().map(|s| s.as_str()).unwrap_or("list");
+            let name = p.get(1).map(|s| s.as_str()).unwrap_or("statica");
+            cmd::snapshot(ctx, action, name)
+        }
         "status" => cmd::status(ctx),
         "doctor" => cmd::doctor(ctx),
         "avds" => cmd::avds(ctx),
         "install" => {
             let replace_system = take_flag(&mut args, "--replace-system");
             let pkg = take_value(&mut args, "--pkg");
+            let abi = take_value(&mut args, "--abi");
             let paths = positional(&args);
             if paths.is_empty() {
                 return Err("install needs at least one apk, bundle, or directory".into());
             }
-            cmd::install(ctx, &paths, replace_system, pkg.as_deref())
+            cmd::install(ctx, &paths, replace_system, pkg.as_deref(), abi.as_deref())
         }
         "uninstall" => {
             let p = positional(&args);
@@ -427,12 +508,24 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
         }
         "shell" => {
             let interactive = take_flag(&mut args, "--interactive") || take_flag(&mut args, "-t");
+            let cwd = take_value(&mut args, "--cwd");
+            let envs = take_values(&mut args, "--env");
+            let session = take_value(&mut args, "--session");
+            let stop_session = take_flag(&mut args, "--stop");
             let cmdline = positional(&args).join(" ");
-            if cmdline.is_empty() && !interactive {
+            if cmdline.is_empty() && !interactive && !stop_session {
                 return Err("shell needs a command (or -t for an interactive PTY)".into());
             }
             let command = if cmdline.is_empty() { None } else { Some(cmdline.as_str()) };
-            cmd::shell(ctx, command, interactive)
+            cmd::shell(
+                ctx,
+                command,
+                interactive,
+                cwd.as_deref(),
+                &envs,
+                session.as_deref(),
+                stop_session,
+            )
         }
         "smoke" => {
             let apks = take_values(&mut args, "--apk");
@@ -510,6 +603,24 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             }
             cmd::push(ctx, &p[0], &p[1])
         }
+        "keymap" => {
+            let press = take_value(&mut args, "--press");
+            let list = take_flag(&mut args, "--list");
+            let p = positional(&args);
+            let path = p.first().ok_or("keymap needs FILE")?;
+            cmd::keymap(ctx, path, press.as_deref(), list)
+        }
+        "sync" => {
+            let watch = take_flag(&mut args, "--watch");
+            let interval = take_value(&mut args, "--interval")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2);
+            let p = positional(&args);
+            if p.len() < 2 {
+                return Err("sync needs LOCAL REMOTE [--watch] [--interval S]".into());
+            }
+            cmd::sync(ctx, &p[0], &p[1], watch, interval)
+        }
         "geo" => {
             let p = positional(&args);
             if p.len() < 2 {
@@ -546,7 +657,7 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             let p = positional(&args);
             let pkg = p.first().ok_or("appops needs PACKAGE")?;
             let op = p.get(1).ok_or("appops needs an operation, e.g. SYSTEM_ALERT_WINDOW")?;
-            let mode = p.get(2).ok_or("appops needs allow|deny|ignore|default|reset")?;
+            let mode = p.get(2).map(|s| s.as_str()).unwrap_or("");
             cmd::appops(ctx, pkg, op, mode)
         }
         "accessibility" => {
@@ -581,6 +692,11 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             cmd::reverse(ctx, &p[0], &p[1])
         }
         "inputs" => cmd::inputs(ctx),
+        "gms" => cmd::gms(ctx),
+        "play" => cmd::play(ctx, &args),
+        "camera" => cmd::camera(ctx),
+        "root" => cmd::root(ctx, false),
+        "unroot" => cmd::root(ctx, true),
         "wait-pkg" => {
             let p = positional(&args);
             let pkg = p.first().ok_or("wait-pkg needs a package")?;
@@ -603,7 +719,7 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             let cats = positional(&args);
             cmd::trace(ctx, seconds, &cats)
         }
-        "redroid" => cmd::redroid(ctx, &positional(&args)),
+        "redroid" => cmd::redroid(ctx, &args),
         "instrument" => {
             if args.is_empty() {
                 return Err("instrument needs a runner component (pkg/runner)".into());

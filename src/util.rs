@@ -160,8 +160,8 @@ pub fn snapshot_fs_ok(fstype: &str) -> bool {
     !matches!(fstype, "overlay" | "overlayfs" | "aufs")
 }
 
-pub fn snapshots_supported() -> bool {
-    fs_type(&state_dir())
+pub fn snapshots_supported_at(path: &Path) -> bool {
+    fs_type(path)
         .map(|t| snapshot_fs_ok(&t))
         .unwrap_or(true)
 }

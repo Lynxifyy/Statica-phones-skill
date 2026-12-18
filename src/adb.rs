@@ -154,6 +154,34 @@ impl Adb {
         Ok(o.stdout)
     }
 
+    /// `adb root` restarts adbd; wait for the device to come back.
+    pub fn root(&self) -> Result<String, String> {
+        let out = self.out(&["root"])?;
+        self.wait_reconnect();
+        Ok(out)
+    }
+
+    pub fn reboot(&self) -> Result<(), String> {
+        let _ = self.try_out(&["reboot"]);
+        self.wait_reconnect();
+        Ok(())
+    }
+
+    pub fn unroot(&self) -> Result<String, String> {
+        let out = self.out(&["unroot"])?;
+        self.wait_reconnect();
+        Ok(out)
+    }
+
+    fn wait_reconnect(&self) {
+        for _ in 0..40 {
+            if self.alive() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+
     pub fn alive(&self) -> bool {
         self.try_out(&["get-state"]).as_deref() == Some("device")
     }
