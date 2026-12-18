@@ -22,6 +22,13 @@
     Activate a device and it cold-boots a real AOSP 15 emulator on this host. The grid tracks everything the grid actually used.
   </p>
 
+  <div class="term" style="margin:10px 0 18px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+    <span class="p">$</span><span>statica connect</span>
+    <input id="extSerial" placeholder="host:port or adb serial (e.g. 100.x.y.z:5555)" style="flex:1;min-width:240px">
+    <button class="btn" onclick="connectExternal()">CONNECT</button>
+    <span id="extMsg" style="font-size:12px;color:var(--dim)"></span>
+  </div>
+
   <div id="grid"></div>
 
   <h2 style="margin-top:32px">// Pool usage</h2>
@@ -34,6 +41,19 @@
 <script src="app.js"></script>
 <script>
 let polling = 3000;
+
+async function connectExternal() {
+  const serial = $("#extSerial").value.trim();
+  if (!serial) return;
+  $("#extMsg").textContent = "connecting…";
+  try {
+    await api("/api/devices/external/connect", { method: "POST", body: JSON.stringify({ serial }) });
+    $("#extMsg").textContent = "connected";
+    render();
+  } catch (e) {
+    $("#extMsg").textContent = e.message;
+  }
+}
 
 async function render() {
   let devs, usage;
@@ -61,7 +81,7 @@ async function render() {
         <span class="status ${statusClass(st)}">${st}</span>
       </div>
       <div class="meta">
-        ${esc(d.desc)} · api 35 · default · x86_64 · mem ${d.memory}MB · ${d.cores}vCPU
+        ${esc(d.desc)}${d.avd ? ` · api 35 · default · x86_64 · mem ${d.memory}MB · ${d.cores}vCPU` : " · external adb target"}
       </div>
       <div class="usage">
         <div><div class="u0">booted</div><div class="u1">${fmtMin(u.booted)}</div></div>
