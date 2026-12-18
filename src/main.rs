@@ -78,6 +78,7 @@ APPS
   uninstall <package>
   clear <package>               wipe app data
   launch <package> [--timeout S]
+  wait-pkg <package> [--timeout S]   wait for a launcher to start its game
   stop <package>                force-stop
   preflight <apk>               package/minSdk/ABI checks before install
   grant <package> <permission>  runtime permission (pm grant)
@@ -127,6 +128,7 @@ SENSORS / TELEPHONY
   sms <number> <text> | call <number> | call end [number]
   airplane on|off | battery <level> [charging|discharging|full] | battery reset
   rotate auto|portrait|landscape|reverse-portrait|reverse-landscape
+  anim on|off                    window/transition/animator scales
   setting get|put|delete <system|secure|global> KEY [VALUE]
 
 EVIDENCE
@@ -579,6 +581,19 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             cmd::reverse(ctx, &p[0], &p[1])
         }
         "inputs" => cmd::inputs(ctx),
+        "wait-pkg" => {
+            let p = positional(&args);
+            let pkg = p.first().ok_or("wait-pkg needs a package")?;
+            let timeout = take_value(&mut args, "--timeout")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60);
+            cmd::wait_pkg(ctx, pkg, timeout)
+        }
+        "anim" => match positional(&args).first().map(|s| s.as_str()) {
+            Some("on") => cmd::anim(ctx, true),
+            Some("off") => cmd::anim(ctx, false),
+            _ => Err("anim needs on|off".into()),
+        },
         "simpleperf" => cmd::simpleperf(ctx, &args),
         "strace" => cmd::strace(ctx, &args),
         "trace" => {

@@ -30,11 +30,12 @@ the original bash implementation (fallback, and a readable reference for the raw
 | `statica shell -t` / `run-bin F` | Interactive PTY / execute a pushed native binary |
 | `statica inputs` / `trace` | Input devices and multitouch caps / `atrace` capture |
 | `statica instrument COMPONENT` | `am instrument -w` for JUnit/Espresso/UIAutomator suites |
-| `statica caps` / `profile <pkg>` | GLES/Vulkan/ABI/display / meminfo + gfxinfo |
+| `statica caps` / `profile <pkg>` | GLES/Vulkan/ABI/native-bridge/display / meminfo + gfxinfo |
 | `statica scrcpy --install` | Fetch the official Linux x86_64 scrcpy, then mirror |
 | `statica simpleperf <pkg>` / `strace <pkg>` | Native CPU profile / syscall trace (guest binaries required) |
 | `statica forward` / `reverse` | adb port forwarding for dev servers, MCP bridges, bundlers |
-| `statica sensor` / `sms` / `call` / `airplane` / `battery` / `rotate` | Sensors, fingerprint, telephony, system state |
+| `statica sensor` / `sms` / `call` / `airplane` / `battery` / `rotate` / `anim` | Sensors, fingerprint, telephony, system state |
+| `statica wait-pkg <pkg>` | Wait for a companion launcher to start its game process |
 | `statica setting get\|put\|delete <ns> KEY [V]` | Dark mode, locale, font scale, animation speed |
 | `statica notifications` / `windows` / `clipboard` | Notification shade, window/surface focus, clipboard |
 | `statica health` / `record` / `geo` / `net` | Battery, memory, disk / screen recording / GPS / network shaping |

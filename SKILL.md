@@ -135,13 +135,14 @@ uniform. It keeps going after a launch failure so the crash evidence still lands
 | `logs [--crash] [--pkg P] [--follow] [--since T] [--level E\|W\|I\|D] [--tag T]... [--engine E] [--clear]` | logcat snapshot or live filtered stream |
 | `shell [-t] [cmd...]` / `run-bin FILE [args...] [--timeout S]` | One-shot shell, interactive PTY, native binary |
 | `instrument COMPONENT [--es K V]...` | `am instrument -w` (JUnit/Espresso/UIAutomator) |
-| `caps` / `profile <pkg>` | GLES/Vulkan/ABI/display / meminfo + gfxinfo |
+| `caps` / `profile <pkg>` | GLES/Vulkan/ABI/native bridge/display / meminfo + gfxinfo |
 | `forward LOCAL REMOTE` / `reverse REMOTE LOCAL` | adb port forwarding |
 | `health` | Battery, memory, storage, uptime |
 | `record <file.mp4> [--seconds N]` | Screen recording |
 | `geo LAT LON` / `net [...]` | Emulated GPS / network shaping |
 | `sensor NAME V...` / `sensor finger ID` | Accelerometer, gyro, light, fingerprint |
-| `sms NUMBER TEXT` / `call NUMBER` / `airplane on\|off` / `battery LEVEL` / `rotate MODE` | Telephony and system state |
+| `sms NUMBER TEXT` / `call NUMBER` / `airplane on\|off` / `battery LEVEL` / `rotate MODE` / `anim on\|off` | Telephony and system state |
+| `wait-pkg PACKAGE [--timeout S]` | Wait for a companion launcher to spawn the game |
 | `setting get\|put\|delete <ns> KEY [VALUE]` | Dark mode, locale, font scale, animations |
 | `notifications` / `windows` / `clipboard get\|set TEXT` | Shade, focus/overlays, clipboard |
 | `pull <remote> <local>` / `push <local> <remote>` | File transfer |

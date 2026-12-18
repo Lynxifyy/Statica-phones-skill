@@ -2856,6 +2856,44 @@ pub fn clipboard(ctx: &Ctx, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- launcher handoff
+pub fn wait_pkg(ctx: &Ctx, pkg: &str, timeout: u64) -> Result<(), String> {
+    let adb = ctx.adb()?;
+    let start = Instant::now();
+    loop {
+        if let Some(pid) = adb.pid_of(pkg) {
+            ctx.emit(
+                &format!("{pkg} is running (pid {pid})"),
+                &format!("{{\"package\":{},\"pid\":{},\"running\":true}}", jstr(pkg), jstr(&pid)),
+            );
+            return Ok(());
+        }
+        if start.elapsed() >= Duration::from_secs(timeout.max(1)) {
+            return Err(format!(
+                "{pkg} did not start within {timeout}s; check `statica logs --crash`"
+            ));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+pub fn anim(ctx: &Ctx, on: bool) -> Result<(), String> {
+    let adb = ctx.adb()?;
+    let value = if on { "1" } else { "0" };
+    for key in [
+        "window_animation_scale",
+        "transition_animation_scale",
+        "animator_duration_scale",
+    ] {
+        adb.sh(&format!("settings put global {key} {value}"))?;
+    }
+    ctx.emit(
+        &format!("animations {}", if on { "on" } else { "off" }),
+        &format!("{{\"animations\":{}}}", if on { "true" } else { "false" }),
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------- settings
 /// Generic `settings get|put|delete` so dark mode, locale, font scale, animation
 /// speed and other system state can be toggled without a bespoke subcommand.
@@ -3044,23 +3082,27 @@ pub fn caps(ctx: &Ctx) -> Result<(), String> {
     let gles = get("ro.opengles.version");
     let vulkan = get("ro.hardware.vulkan");
     let gpu = get("ro.hardware.egl");
+    let bridge = get("ro.dalvik.vm.native.bridge");
+    let bridge_exec = get("ro.enable.native.bridge.exec");
     let (w, h) = display_size(&adb).unwrap_or((0, 0));
     let density = display_density(&adb).unwrap_or(0);
     let human = format!(
-        "android: {} (API {})\nabi: {}\nabilist: {}\ngles: {}\nvulkan: {}\negl: {}\ndisplay: {w}x{h} @ {density}dpi",
-        props.release, props.sdk, props.abi, props.abilist, gles, vulkan, gpu
+        "android: {} (API {})\nabi: {}\nabilist: {}\ngles: {}\nvulkan: {}\negl: {}\nnative_bridge: {} (exec={})\ndisplay: {w}x{h} @ {density}dpi",
+        props.release, props.sdk, props.abi, props.abilist, gles, vulkan, gpu, bridge, bridge_exec
     );
     ctx.emit(
         &human,
         &format!(
-            "{{\"android\":{},\"sdk\":{},\"abi\":{},\"abilist\":{},\"gles\":{},\"vulkan\":{},\"egl\":{},\"width\":{w},\"height\":{h},\"density\":{density}}}",
+            "{{\"android\":{},\"sdk\":{},\"abi\":{},\"abilist\":{},\"gles\":{},\"vulkan\":{},\"egl\":{},\"native_bridge\":{},\"native_bridge_exec\":{},\"width\":{w},\"height\":{h},\"density\":{density}}}",
             jstr(&props.release),
             jstr(&props.sdk),
             jstr(&props.abi),
             jstr(&props.abilist),
             jstr(&gles),
             jstr(&vulkan),
-            jstr(&gpu)
+            jstr(&gpu),
+            jstr(&bridge),
+            jstr(&bridge_exec)
         ),
     );
     Ok(())
