@@ -3841,19 +3841,60 @@ pub fn windows(ctx: &Ctx) -> Result<(), String> {
     Ok(())
 }
 
+const CLIP_REMOTE: &str = "/data/local/tmp/statica-clip.dex";
+const CLIP_DEX: &[u8] = include_bytes!("../assets/statica-clip.dex");
+
+/// API 35 dropped `cmd clipboard`, but shell UID can call IClipboard directly.
+/// The tiny dex uses `com.android.shell` as the calling package so appops
+/// accepts it; it is pushed once per boot and runs through app_process.
+fn clipboard_helper(adb: &Adb) -> Result<(), String> {
+    if adb
+        .sh_try(&format!("test -s {CLIP_REMOTE} && echo ok"))
+        .as_deref()
+        == Some("ok")
+    {
+        return Ok(());
+    }
+    let dir = temp_dir("clip")?;
+    let local = dir.join("statica-clip.dex");
+    fs::write(&local, CLIP_DEX).map_err(|e| format!("write clipboard helper: {e}"))?;
+    let pushed = adb.out(&[
+        "push",
+        local.to_str().ok_or("clipboard helper path is not UTF-8")?,
+        CLIP_REMOTE,
+    ]);
+    let _ = fs::remove_dir_all(&dir);
+    pushed.map(|_| ())
+}
+
+fn clipboard_app(adb: &Adb, verb: &str, text: Option<&str>) -> Result<String, String> {
+    clipboard_helper(adb)?;
+    let base = format!("CLASSPATH={CLIP_REMOTE} app_process /system/bin com.statica.Clip {verb}");
+    let cmd = match text {
+        Some(t) => format!("{base} {}", shq(t)),
+        None => base,
+    };
+    let o = adb.output(&["shell", &cmd])?;
+    let out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    if !o.status.success() || out.contains("ERR ") {
+        return Err(format!("clipboard helper failed: {}", out.trim()));
+    }
+    Ok(out.trim().to_string())
+}
+
 pub fn clipboard(ctx: &Ctx, args: &[String]) -> Result<(), String> {
     let adb = ctx.adb()?;
     match args.first().map(|s| s.as_str()) {
         Some("get") | None => {
-            let o = adb.output(&["shell", "cmd clipboard get"])?;
-            let out = format!(
-                "{}{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            );
-            if out.contains("No shell command") || out.trim().is_empty() {
-                return Err("clipboard get: this image exposes no shell clipboard command; use an app-side helper".into());
-            }
+            let out = clipboard_app(&adb, "get", None).or_else(|helper| {
+                adb.sh_try("cmd clipboard get")
+                    .filter(|s| !s.contains("No shell command"))
+                    .ok_or(helper)
+            })?;
             ctx.emit(&out, &format!("{{\"clipboard\":{}}}", jstr(out.trim())));
         }
         Some("set") => {
@@ -3861,15 +3902,12 @@ pub fn clipboard(ctx: &Ctx, args: &[String]) -> Result<(), String> {
             if text.is_empty() {
                 return Err("clipboard set needs text".into());
             }
-            let o = adb.output(&["shell", &format!("cmd clipboard set text {}", shq(&text))])?;
-            let out = format!(
-                "{}{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            );
-            if out.contains("No shell command") {
-                return Err("clipboard set: this image exposes no shell clipboard command; use an app-side helper".into());
-            }
+            clipboard_app(&adb, "set", Some(&text)).or_else(|helper| {
+                adb.sh_try(&format!("cmd clipboard set text {}", shq(&text)))
+                    .filter(|s| !s.contains("No shell command"))
+                    .ok_or(helper)
+                    .map(|_| String::new())
+            })?;
             ctx.emit(&format!("clipboard set ({} chars)", text.chars().count()), "{\"clipboard\":\"set\"}");
         }
         Some(other) => return Err(format!("clipboard: unknown {other:?} (get|set TEXT)")),
