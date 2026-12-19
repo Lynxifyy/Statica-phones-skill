@@ -41,7 +41,7 @@ the original bash implementation (fallback, and a readable reference for the raw
 | `statica sensor` / `sms` / `call` / `airplane` / `battery` / `rotate` / `anim` | Sensors, fingerprint, telephony, system state |
 | `statica wait-pkg <pkg>` | Wait for a companion launcher to start its game process |
 | `statica setting get\|put\|delete <ns> KEY [V]` | Dark mode, locale, font scale, animation speed |
-| `statica notifications` / `windows` / `clipboard` | Notification shade, window/surface focus, clipboard (API 35 AOSP has no shell clipboard command; the CLI says so instead of pretending) |
+| `statica notifications` / `windows` / `clipboard` | Notification shade, window/surface focus, and real clipboard get/set (the CLI pushes a tiny `app_process` helper because API 35 AOSP dropped `cmd clipboard`) |
 | `statica gms` / `play [PKG]` / `camera` | Play services status, open Play Store, host webcams + guest camera IDs |
 | `statica health` / `record` / `geo` / `net` | Battery, memory, disk / screen recording / GPS / network shaping |
 | `statica smoke --apk F [--apk F2] [--split-dir D]` | Full gate: install → launch → screenshot → UI → logcat |
@@ -225,8 +225,9 @@ The static marketing site (`web/site/`) is published to
   No `/dev/kvm`, so boots and frames still take minutes.
 - Bluetooth is disabled after boot by default because the emulated BT stack SIGABRTs under TCG;
   pass `--bluetooth` when the app under test needs it.
-- `clipboard get/set` needs a shell clipboard command, which API 35 AOSP does not ship; the
-  commands return an explicit error instead of a false success. Use an app-side helper if needed.
+- `clipboard get/set` works on API 35 AOSP without root: `statica` pushes
+  `assets/statica-clip.dex` to `/data/local/tmp` and calls `IClipboard` through `app_process` as
+  `com.android.shell`. If a device blocks that path it falls back to `cmd clipboard` when present.
 - `text` is ASCII-only on the stock AOSP image; Android's `input text` throws a
   `NullPointerException` for CJK/emoji. Install ADBKeyboard (`com.android.adbkeyboard`) and
   `statica text`/the console automatically switch IMEs, inject Unicode, and restore the previous

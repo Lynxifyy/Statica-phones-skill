@@ -145,7 +145,7 @@ uniform. It keeps going after a launch failure so the crash evidence still lands
 | `sms NUMBER TEXT` / `call NUMBER` / `airplane on\|off` / `battery LEVEL` / `rotate MODE` / `anim on\|off` | Telephony and system state |
 | `wait-pkg PACKAGE [--timeout S]` | Wait for a companion launcher to spawn the game |
 | `setting get\|put\|delete <ns> KEY [VALUE]` | Dark mode, locale, font scale, animations |
-| `notifications` / `windows` / `clipboard get\|set TEXT` | Shade, focus/overlays, clipboard (errors honestly when the image has no shell clipboard) |
+| `notifications` / `windows` / `clipboard get\|set TEXT` | Shade, focus/overlays, real clipboard (bundled `app_process` helper on API 35) |
 | `gms` / `play [PKG]` / `camera` | Play services status, open Store, host/guest cameras |
 | `pull <remote> <local>` / `push <local> <remote>` | File transfer |
 | `scrcpy [--install] [args...]` | Mirroring/recording; `--install` fetches Linux x86_64; `--no-window --record out.mp4` for headless |
@@ -230,7 +230,7 @@ claim of one as false for this environment. `statica bench` reproduces these num
 - **No real telephony/SMS/camera/NFC.** Emulated GPS and network shaping are available (`geo`,
   `net`); `camera` shows host webcams and guest IDs; use `--camera-back virtualscene` or `webcam0`.
 - **Bluetooth is off by default** because the emulated BT stack SIGABRTs under TCG; `--bluetooth`
-  opts in. **Clipboard** has no shell implementation on API 35 AOSP; the CLI returns an error.
+  opts in. **Clipboard** uses a bundled `app_process` helper on API 35 AOSP (no root needed).
 
 ## Verification status
 
