@@ -144,10 +144,11 @@ pub fn fs_type(path: &Path) -> Option<String> {
     let mut best: Option<(usize, String)> = None;
     for line in mounts.lines() {
         let mut it = line.split_whitespace();
-        let _dev = it.next()?;
-        let mp = it.next()?.replace("\\040", " ");
-        let fstype = it.next()?;
-        if canon.starts_with(&mp) && best.as_ref().map_or(true, |(len, _)| mp.len() > *len) {
+        let (Some(_dev), Some(mp), Some(fstype)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        let mp = mp.replace("\\040", " ");
+        if canon.starts_with(Path::new(&mp)) && best.as_ref().map_or(true, |(len, _)| mp.len() > *len) {
             best = Some((mp.len(), fstype.to_string()));
         }
     }

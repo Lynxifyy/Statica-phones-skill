@@ -1,5 +1,7 @@
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::util;
 
@@ -39,6 +41,15 @@ pub fn normalize_target(target: &str) -> String {
         target.to_string()
     } else {
         format!("{target}:5555")
+    }
+}
+
+/// `adb forward`/`reverse` require a socket spec; accept a bare port as tcp.
+fn socket_spec(spec: &str) -> String {
+    if spec.chars().all(|c| c.is_ascii_digit()) && !spec.is_empty() {
+        format!("tcp:{spec}")
+    } else {
+        spec.to_string()
     }
 }
 
@@ -106,9 +117,51 @@ impl Adb {
     }
 
     pub fn output(&self, args: &[&str]) -> Result<Output, String> {
+        let timeout = std::env::var("STATICA_ADB_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_secs)
+            .unwrap_or_else(|| Duration::from_secs(1800));
         let mut c = self.base();
-        c.args(args).stdin(Stdio::null());
-        c.output().map_err(|e| format!("adb {}: {e}", args.join(" ")))
+        c.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c.spawn().map_err(|e| format!("adb {}: {e}", args.join(" ")))?;
+        let mut stdout = child.stdout.take().ok_or("adb stdout unavailable")?;
+        let mut stderr = child.stderr.take().ok_or("adb stderr unavailable")?;
+        let out_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        });
+        let err_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            buf
+        });
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| format!("adb {}: {e}", args.join(" ")))?
+            {
+                break status;
+            }
+            if started.elapsed() > timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "adb {} timed out after {}s (raise STATICA_ADB_TIMEOUT for slow installs)",
+                    args.join(" "),
+                    timeout.as_secs()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let stdout = out_thread.join().unwrap_or_default();
+        let stderr = err_thread.join().unwrap_or_default();
+        Ok(Output { status, stdout, stderr })
     }
 
     pub fn out(&self, args: &[&str]) -> Result<String, String> {
@@ -157,6 +210,10 @@ impl Adb {
     /// `adb root` restarts adbd; wait for the device to come back.
     pub fn root(&self) -> Result<String, String> {
         let out = self.out(&["root"])?;
+        let lower = out.to_lowercase();
+        if lower.contains("cannot run as root") || lower.contains("not allowed") {
+            return Err(format!("adb root failed: {}", out.trim()));
+        }
         self.wait_reconnect();
         Ok(out)
     }
@@ -188,13 +245,25 @@ impl Adb {
 
     /// Host -> guest socket forwarding (`adb forward tcp:8080 tcp:8080`).
     pub fn forward(&self, local: &str, remote: &str) -> Result<String, String> {
-        self.out(&["forward", local, remote])
+        let local = socket_spec(local);
+        let remote = socket_spec(remote);
+        self.out(&["forward", &local, &remote])
+    }
+
+    pub fn forward_remove(&self, local: &str) -> Result<String, String> {
+        self.out(&["forward", "--remove", &socket_spec(local)])
+    }
+
+    pub fn reverse_remove(&self, remote: &str) -> Result<String, String> {
+        self.out(&["reverse", "--remove", &socket_spec(remote)])
     }
 
     /// Guest -> host socket forwarding (`adb reverse tcp:8080 tcp:8080`), so a
     /// bundler or MCP bridge on the host is reachable from the app under test.
     pub fn reverse(&self, remote: &str, local: &str) -> Result<String, String> {
-        self.out(&["reverse", remote, local])
+        let remote = socket_spec(remote);
+        let local = socket_spec(local);
+        self.out(&["reverse", &remote, &local])
     }
 
     /// `adb shell -t` with inherited stdio: a real PTY the operator can type in.
@@ -235,7 +304,8 @@ impl Adb {
     }
 
     pub fn pid_of(&self, pkg: &str) -> Option<String> {
-        self.sh_try(&format!("pidof {pkg}"))
+        let quoted = format!("'{}'", pkg.replace('\'', "'\\''"));
+        self.sh_try(&format!("pidof {quoted}"))
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.split_whitespace().next().unwrap_or("").to_string())
             .filter(|s| !s.is_empty())
@@ -310,6 +380,14 @@ mod tests {
         assert_eq!(normalize_target("192.168.1.20"), "192.168.1.20:5555");
         assert_eq!(normalize_target("phone:5556"), "phone:5556");
         assert_eq!(normalize_target("emulator-5554"), "emulator-5554");
+    }
+
+    #[test]
+    fn bare_ports_become_tcp_specs() {
+        assert_eq!(socket_spec("8080"), "tcp:8080");
+        assert_eq!(socket_spec("tcp:8080"), "tcp:8080");
+        assert_eq!(socket_spec("localabstract:foo"), "localabstract:foo");
+        assert_eq!(socket_spec(""), "");
     }
 
     #[test]
