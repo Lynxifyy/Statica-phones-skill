@@ -41,7 +41,13 @@ pub const GPU_MODES: &[&str] = &[
 pub struct Guest {
     pub api: u32,
     pub image: String,
+    /// ABI of the actual system image. On x86 hosts an arm64-v8a request is
+    /// translated and this becomes `x86_64`.
     pub abi: String,
+    /// ABI the caller asked for, before translation.
+    pub requested_abi: String,
+    /// True when running on the x86_64 + libndk_translation compatibility layer.
+    pub translation: bool,
     pub port: u16,
     pub device: String,
     pub gpu: String,
@@ -54,10 +60,13 @@ pub struct Guest {
 
 impl Guest {
     pub fn new(api: Option<u32>, image: Option<String>, abi: Option<String>, port: Option<u16>) -> Self {
+        let abi = abi.unwrap_or_else(|| DEFAULT_ABI.to_string());
         Self {
             api: api.unwrap_or(DEFAULT_API),
             image: image.unwrap_or_else(|| DEFAULT_IMAGE.to_string()),
-            abi: abi.unwrap_or_else(|| DEFAULT_ABI.to_string()),
+            abi: abi.clone(),
+            requested_abi: abi,
+            translation: false,
             port: port.unwrap_or(DEFAULT_PORT),
             device: DEFAULT_DEVICE.to_string(),
             gpu: DEFAULT_GPU.to_string(),
@@ -152,8 +161,58 @@ pub fn ensure_config(g: &Guest) -> Result<(), String> {
     util::write_atomic(&cfg, &(lines.join("\n") + "\n"))
 }
 
+/// Install a missing system image through sdkmanager. The Play image is the
+/// arm64 translation layer on x86_64, so an ABI request must not dead-end on a
+/// package the SDK can fetch.
+fn ensure_system_image(package: &str) -> Result<(), String> {
+    let parts: Vec<&str> = package.split(';').collect();
+    if parts.len() == 4 {
+        let path = util::sdk_root().join(format!(
+            "system-images/android-{}/{}/{}",
+            parts[1], parts[2], parts[3]
+        ));
+        if path.is_dir() {
+            return Ok(());
+        }
+    }
+    let sdkmanager = util::sdk_root().join("cmdline-tools/latest/bin/sdkmanager");
+    if !sdkmanager.is_file() {
+        return Err(format!(
+            "{} is missing and sdkmanager is not installed; run scripts/bootstrap.sh",
+            package
+        ));
+    }
+    util::log(&format!("installing {package} (first run, large download)"));
+    let java = util::java_home().unwrap_or_else(|| PathBuf::from("/usr"));
+    let path = format!("{}/bin:{}", java.display(), std::env::var("PATH").unwrap_or_default());
+    let mut child = Command::new(&sdkmanager)
+        .args(["--sdk_root", &util::sdk_root().to_string_lossy(), "--install", package])
+        .env("JAVA_HOME", &java)
+        .env("PATH", path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("sdkmanager: {e}"))?;
+    if let Some(stdin) = child.stdin.as_mut() {
+        let _ = stdin.write_all(b"y\ny\ny\ny\ny\ny\ny\ny\n");
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("sdkmanager wait: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "sdkmanager could not install {package}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 pub fn ensure_avd(g: &Guest) -> Result<(), String> {
+    let package = format!("system-images;android-{};{};{}", g.api, g.image, g.abi);
     if avd_exists(&g.name()) {
+        ensure_system_image(&package)?;
         return ensure_config(g);
     }
     let avdmanager = util::sdk_root().join("cmdline-tools/latest/bin/avdmanager");
@@ -166,10 +225,10 @@ pub fn ensure_avd(g: &Guest) -> Result<(), String> {
     let java = util::java_home().ok_or_else(|| {
         "no JDK found; run scripts/bootstrap.sh (it installs one into ~/.statica/jdk)".to_string()
     })?;
-    let image = format!("system-images;android-{};{};{}", g.api, g.image, g.abi);
+    ensure_system_image(&package)?;
     let path = format!("{}/bin:{}", java.display(), std::env::var("PATH").unwrap_or_default());
     let mut child = Command::new(&avdmanager)
-        .args(["create", "avd", "-n", &g.name(), "-k", &image, "-d", &g.device, "--force"])
+        .args(["create", "avd", "-n", &g.name(), "-k", &package, "-d", &g.device, "--force"])
         .env("JAVA_HOME", &java)
         .env("ANDROID_AVD_HOME", avd_home())
         .env("PATH", path)
@@ -201,6 +260,60 @@ pub fn avd_abi(name: &str) -> Option<String> {
         let (k, v) = l.split_once('=')?;
         (k.trim() == "abi.type").then(|| v.trim().to_string())
     })
+}
+
+/// True when this x86_64 image carries Android's ARM native bridge. The
+/// `google_apis_playstore` image advertises `abilist=x86_64,arm64-v8a` and
+/// `ro.dalvik.vm.native.bridge=libndk_translation.so` in its build.prop.
+pub fn image_has_arm_translation(api: u32, image: &str) -> bool {
+    let prop = util::sdk_root()
+        .join(format!("system-images/android-{api}/{image}/x86_64/build.prop"));
+    std::fs::read_to_string(prop)
+        .map(|s| s.contains("libndk_translation.so") || s.contains("libhoudini.so"))
+        .unwrap_or(false)
+}
+
+pub fn arm_translation_image(api: u32) -> Option<&'static str> {
+    IMAGE_PRESETS
+        .iter()
+        .copied()
+        .find(|image| image_has_arm_translation(api, image))
+}
+
+/// On an x86_64 host an arm64-v8a guest cannot be run natively by the SDK
+/// emulator. Swap the request to the x86_64 image with Android's ARM native
+/// bridge: the guest then exposes `abilist=x86_64,arm64-v8a` and installs/runs
+/// arm64 APKs through libndk_translation, without a physical phone.
+pub fn enable_arm_translation(g: &mut Guest) -> Result<(), String> {
+    if !g.requested_abi.starts_with("arm") || !crate::adb::host_is_x86() {
+        return Ok(());
+    }
+    if g.requested_abi != "arm64-v8a" {
+        return Err(format!(
+            "{} cannot be translated on an x86_64 host; the native bridge covers arm64-v8a. \
+             Use --abi arm64-v8a or a physical/Redroid arm device.",
+            g.requested_abi
+        ));
+    }
+    let image = if image_has_arm_translation(g.api, &g.image) {
+        g.image.clone()
+    } else if let Some(image) = arm_translation_image(g.api) {
+        image.to_string()
+    } else {
+        // ensure_avd installs the missing image through sdkmanager.
+        "google_apis_playstore".to_string()
+    };
+    if image != g.image {
+        util::log(&format!(
+            "arm64-v8a on x86_64: using {image} x86_64 + libndk_translation (compatibility layer)"
+        ));
+    } else {
+        util::log("arm64-v8a on x86_64: using the image's libndk_translation native bridge");
+    }
+    g.image = image;
+    g.abi = "x86_64".to_string();
+    g.translation = true;
+    Ok(())
 }
 
 pub fn pid_file(port: u16) -> PathBuf {
@@ -403,5 +516,26 @@ mod tests {
         assert!(GPU_MODES.contains(&DEFAULT_GPU));
         assert!(CAMERA_MODES.contains(&"none"));
         assert!(IMAGE_PRESETS.contains(&DEFAULT_IMAGE));
+    }
+
+    #[test]
+    fn arm64_request_uses_x86_translation_image() {
+        if !cfg!(target_arch = "x86_64")
+            || !image_has_arm_translation(DEFAULT_API, "google_apis_playstore")
+        {
+            return;
+        }
+        let mut g = Guest::new(
+            Some(DEFAULT_API),
+            Some("default".into()),
+            Some("arm64-v8a".into()),
+            None,
+        );
+        enable_arm_translation(&mut g).unwrap();
+        assert_eq!(g.abi, "x86_64");
+        assert_eq!(g.image, "google_apis_playstore");
+        assert_eq!(g.requested_abi, "arm64-v8a");
+        assert!(g.translation);
+        assert!(g.name().contains("google_apis_playstore-x86_64"));
     }
 }

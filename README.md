@@ -211,12 +211,16 @@ The static marketing site (`web/site/`) is published to
   `~/.statica/redroid/<name>/data` across `down`/`up`, and accepts `--name`, `--gpu host|guest`,
   `--width`, `--height`, `--dpi`, `--fps`. A host without binderfs (this container) cannot run
   Redroid; use `statica connect` to a phone.
+- **ARM64 compatibility layer.** On x86_64, `statica up --abi arm64-v8a` does not fail: it
+  boots the `google_apis_playstore` x86_64 image, whose `libndk_translation.so` exposes
+  `abilist x86_64,arm64-v8a`. `statica install --abi arm64-v8a` installs and runs real AArch64
+  JNI libraries; `status` reports `arm64=translated` and `doctor` shows the layer. Install the
+  image once with `sdkmanager "system-images;android-35;google_apis_playstore;x86_64"` (or
+  `STATICA_ARM64=1 scripts/bootstrap.sh`). Translation is correct but slow under TCG; use a
+  physical arm64 phone (`statica connect`) for interactive 3D games.
 - No automated Play Store login. Boot `--image google_apis_playstore` for Play services and the
   Store, then sign in manually; `statica gms` reports what is installed and `statica play [PKG]`
-  opens the Store. That image also exposes `abilist x86_64,arm64-v8a` with
-  `libndk_translation.so`; arm64 APKs install with `statica install --abi arm64-v8a` and run
-  translated. Translation is correct but slow under TCG; KVM or a real arm64 phone is required
-  for interactive 3D games.
+  opens the Store.
 - Telephony/SMS, sensors, fingerprint and battery state are emulated; there is no real radio, NFC,
   or camera capture. `statica camera` lists host webcams and guest camera IDs; use
   `--camera-back virtualscene` for a synthetic scene or `webcam0` when the host exposes `/dev/video*`.
@@ -254,7 +258,7 @@ Cargo.toml, src/                # Rust CLI (statica)
 scripts/bootstrap.sh            # idempotent SDK install + CLI build
 scripts/statica                 # CLI wrapper, builds on first use
 scripts/phone.sh                # original bash lifecycle (subset; no bundles/intent/sensors)
-tests/make-fixtures.sh          # builds hello.apk and crash.apk for a device self-test
+tests/make-fixtures.sh          # builds hello/crash/arm64 APKs for a device self-test
 references/android-emulator.md  # flags, AVD tuning, adb recipes
 references/troubleshooting.md   # failure modes and fixes
 references/other-phone-os.md    # postmarketOS, Ubuntu Touch, Android-x86 notes

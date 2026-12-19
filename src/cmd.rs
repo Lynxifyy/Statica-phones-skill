@@ -105,40 +105,56 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
         return Err("--memory and --cores must be greater than zero".into());
     }
 
-    // The bundled QEMU2 refuses arm guests on an x86_64 host. Catch it here
-    // instead of leaving a dead emulator process and a cryptic log line.
-    let guest_arm = g.abi.starts_with("arm");
-    if guest_arm && adb::host_is_x86() {
-        return Err(format!(
-            "cannot run the {abi} system image on an {host} host: the SDK emulator's QEMU only executes x86 guests here.\n\
-             For arm64 apps (e.g. Minecraft Bedrock) use a real device or an arm64 container:\n\
-               statica connect <phone-or-redroid-host:5555>\n\
-               statica --serial <serial> install app.apk\n\
-             Or keep the local emulator on x86_64 and install an x86_64 build of the app.",
-            abi = g.abi,
-            host = adb::host_arch()
-        ));
-    }
+    // The bundled QEMU2 refuses arm guests on an x86_64 host. Instead of
+    // leaving a dead process, switch to the x86_64 image with Android's ARM
+    // native bridge; the guest then advertises arm64-v8a in abilist.
+    avd::enable_arm_translation(&mut g)?;
+    let mut restart_for_translation = false;
     if let Ok(adb) = Adb::new(&g.serial()) {
-        if adb.alive() && adb.booted() && !o.wipe {
+        if g.translation && adb.alive() {
+            let bridge = adb.props().abilist;
+            if !bridge.split(',').any(|a| a.trim() == "arm64-v8a") {
+                log(&format!(
+                    "{} is an x86 guest without the arm64 bridge; restarting with the compatibility image",
+                    g.serial()
+                ));
+                if !avd::stop(g.port) {
+                    return Err(format!("could not restart {} for the arm64 layer", g.serial()));
+                }
+                restart_for_translation = true;
+            }
+        }
+        if !restart_for_translation && adb.alive() && adb.booted() && !o.wipe {
             log(&format!("{} already booted", g.serial()));
             ctx.emit(
                 &g.serial(),
-                &format!("{{\"serial\":{},\"booted\":true,\"reused\":true}}", jstr(&g.serial())),
+                &format!(
+                    "{{\"serial\":{},\"booted\":true,\"reused\":true,\"abi\":{},\"requested_abi\":{},\"translation\":{}}}",
+                    jstr(&g.serial()),
+                    jstr(&g.abi),
+                    jstr(&g.requested_abi),
+                    g.translation
+                ),
             );
             return Ok(());
         }
-        if adb.alive() && !o.wipe {
+        if !restart_for_translation && adb.alive() && !o.wipe {
             log(&format!("{} is already booting; waiting instead of starting a duplicate", g.serial()));
             avd::wait_boot(&adb, Duration::from_secs(o.timeout), Some(g.port))?;
             avd::configure(&adb, o.bluetooth);
             ctx.emit(
                 &g.serial(),
-                &format!("{{\"serial\":{},\"booted\":true,\"reused\":true}}", jstr(&g.serial())),
+                &format!(
+                    "{{\"serial\":{},\"booted\":true,\"reused\":true,\"abi\":{},\"requested_abi\":{},\"translation\":{}}}",
+                    jstr(&g.serial()),
+                    jstr(&g.abi),
+                    jstr(&g.requested_abi),
+                    g.translation
+                ),
             );
             return Ok(());
         }
-        if adb.alive() && o.wipe {
+        if !restart_for_translation && adb.alive() && o.wipe {
             log(&format!("stopping {} for --wipe", g.serial()));
             if !avd::stop(g.port) {
                 return Err(format!("could not stop {} for --wipe", g.serial()));
@@ -206,16 +222,25 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
         "booted in {secs}s (Android {} / API {})",
         props.release, props.sdk
     ));
+    if g.translation {
+        log(&format!(
+            "arm64-v8a compatibility layer active: guest abilist is {}; install arm64 APKs normally",
+            props.abilist
+        ));
+    }
     ctx.emit(
         &g.serial(),
         &format!(
-            "{{\"serial\":{},\"booted\":true,\"reused\":false,\"boot_seconds\":{},\"wall_seconds\":{},\"android\":{},\"sdk\":{},\"abi\":{},\"snapshot\":{},\"display_live\":{}}}",
+            "{{\"serial\":{},\"booted\":true,\"reused\":false,\"boot_seconds\":{},\"wall_seconds\":{},\"android\":{},\"sdk\":{},\"abi\":{},\"requested_abi\":{},\"translation\":{},\"abilist\":{},\"snapshot\":{},\"display_live\":{}}}",
             jstr(&g.serial()),
             secs,
             started.elapsed().as_secs(),
             jstr(&props.release),
             jstr(&props.sdk),
             jstr(&props.abi),
+            jstr(&g.requested_abi),
+            g.translation,
+            jstr(&props.abilist),
             snapshot_ready,
             display.as_ref().map(|d| d.live()).unwrap_or(false)
         ),
@@ -253,7 +278,9 @@ pub fn pool(
                 o.snapshot = false;
                 log(&format!("pool: starting port {port} ({}/{count})", i + 1));
                 up(ctx, &o)?;
-                rows.push(format!("{port}\t{}\n", Guest::new(o.api, o.image.clone(), o.abi.clone(), Some(port)).name()));
+                let mut pg = Guest::new(o.api, o.image.clone(), o.abi.clone(), Some(port));
+                avd::enable_arm_translation(&mut pg)?;
+                rows.push(format!("{port}\t{}\n", pg.name()));
                 let _ = fs::write(&state, rows.concat());
             }
             let body = rows.concat();
@@ -365,6 +392,7 @@ pub fn status(ctx: &Ctx) -> Result<(), String> {
         let mut release = String::new();
         let mut sdk = String::new();
         let mut abi = String::new();
+        let mut abilist = String::new();
         let mut boot = String::new();
         if d.state == "device" {
             if let Ok(a) = Adb::new(&d.serial) {
@@ -372,26 +400,32 @@ pub fn status(ctx: &Ctx) -> Result<(), String> {
                 release = p.release;
                 sdk = p.sdk;
                 abi = p.abi;
+                abilist = p.abilist;
                 boot = p.boot_completed;
             }
         }
         let booted = boot == "1";
+        let translated = abi.starts_with("x86")
+            && abilist.split(',').any(|a| a.trim() == "arm64-v8a");
         rows.push(format!(
-            "{}  state={}  android={}  api={}  abi={}  booted={}",
+            "{}  state={}  android={}  api={}  abi={}  arm64={}  booted={}",
             d.serial,
             d.state,
             if release.is_empty() { "-" } else { &release },
             if sdk.is_empty() { "-" } else { &sdk },
             if abi.is_empty() { "-" } else { &abi },
+            if translated { "translated" } else { "native" },
             booted
         ));
         json.push(format!(
-            "{{\"serial\":{},\"state\":{},\"android\":{},\"sdk\":{},\"abi\":{},\"booted\":{}}}",
+            "{{\"serial\":{},\"state\":{},\"android\":{},\"sdk\":{},\"abi\":{},\"abilist\":{},\"translation\":{},\"booted\":{}}}",
             jstr(&d.serial),
             jstr(&d.state),
             jstr(&release),
             jstr(&sdk),
             jstr(&abi),
+            jstr(&abilist),
+            translated,
             booted
         ));
     }
@@ -2898,13 +2932,24 @@ pub fn doctor(ctx: &Ctx) -> Result<(), String> {
         format!("system images: {}", avd::IMAGE_PRESETS.join(", ")),
         format!("gpu modes: {}", avd::GPU_MODES.join(", ")),
     ];
-    // Warn about AVDs this host's emulator cannot execute.
     let mut warnings = Vec::new();
+    if adb::host_is_x86() {
+        match avd::arm_translation_image(avd::DEFAULT_API) {
+            Some(image) => lines.push(format!(
+                "arm64 layer: {image} x86_64 (libndk_translation; `up --abi arm64-v8a`)"
+            )),
+            None => warnings.push(format!(
+                "arm64 layer: image missing; `up --abi arm64-v8a` will download system-images;android-{};google_apis_playstore;x86_64",
+                avd::DEFAULT_API
+            )),
+        }
+    }
+    // Warn about AVDs this host's emulator cannot execute natively.
     for name in &avds {
         if let Some(abi) = avd::avd_abi(name) {
             if abi.starts_with("arm") && adb::host_is_x86() {
                 warnings.push(format!(
-                    "{name}: guest ABI {abi} cannot boot on {host}; use `statica connect` to an arm64 device"
+                    "{name}: native {abi} AVD cannot boot on {host}; `up --abi arm64-v8a` uses the translation layer instead"
                 ));
             }
         }

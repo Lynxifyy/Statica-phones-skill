@@ -2,7 +2,8 @@
 # Install the Android SDK pieces Statica Phone needs.
 #
 # Usage: bootstrap.sh [extra sdkmanager packages...]
-# Env:   ANDROID_HOME (default: $HOME/.statica/sdk), CMDLINE_TOOLS_VERSION
+# Env:   ANDROID_HOME (default: $HOME/.statica/sdk), CMDLINE_TOOLS_VERSION,
+#        STATICA_ARM64=1 (also install the x86_64 Play image used by the arm64 layer)
 set -euo pipefail
 
 SDK=${ANDROID_HOME:-${STATICA_SDK:-$HOME/.statica/sdk}}
@@ -35,6 +36,9 @@ log "accepting licenses"
 yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses >/dev/null 2>&1 || true
 
 packages=("platform-tools" "emulator" "system-images;android-${API};${IMAGE};${ABI}")
+if [ "${STATICA_ARM64:-0}" = "1" ]; then
+  packages+=("system-images;android-${API};google_apis_playstore;x86_64")
+fi
 if [ $# -gt 0 ]; then packages+=("$@"); fi
 log "installing: ${packages[*]}"
 "$SDKMANAGER" --sdk_root="$SDK" --install "${packages[@]}"

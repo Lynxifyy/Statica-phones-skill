@@ -25,6 +25,8 @@ STATE=${STATICA_STATE:-$HOME/.statica/run}
 API=35
 IMAGE=default
 ABI=x86_64
+REQUESTED_ABI=
+TRANSLATION=0
 PORT=5554
 MEMORY=2048
 CORES=2
@@ -63,23 +65,36 @@ parse_up_args() {
     case "$1" in
       --api) API=$2; shift 2 ;;
       --image) IMAGE=$2; shift 2 ;;
-      --abi) ABI=$2; shift 2 ;;
+      --abi) REQUESTED_ABI=$2; ABI=$2; shift 2 ;;
       --memory) MEMORY=$2; shift 2 ;;
       --cores) CORES=$2; shift 2 ;;
       --cold) COLD=1; shift ;;
       *) die "unknown up option: $1" ;;
     esac
   done
+  if [ "$ABI" != "x86_64" ] && [ "$ABI" != "x86" ] && [[ "$(uname -m)" == x86_64 || "$(uname -m)" == amd64 ]]; then
+    # The bundled QEMU2 cannot run an arm guest on an x86_64 host. Use the
+    # x86_64 Play image's libndk_translation native bridge instead.
+    [ "$ABI" = "arm64-v8a" ] || die "$ABI cannot be translated on $(uname -m); use --abi arm64-v8a or a physical/Redroid arm device"
+    log "$ABI on $(uname -m): using google_apis_playstore x86_64 + libndk_translation (compatibility layer)"
+    ABI=x86_64
+    IMAGE=google_apis_playstore
+    TRANSLATION=1
+  fi
 }
 
 ensure_avd() {
   local name
   name=$(avd_name)
+  local pkg="system-images;android-${API};${IMAGE};${ABI}"
   if "$AVDMANAGER" list avd 2>/dev/null | grep -q "Name: $name\$"; then
+    if [ ! -d "$SDK/system-images/android-${API}/${IMAGE}/${ABI}" ]; then
+      log "installing missing $pkg"
+      yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "$pkg" >/dev/null
+    fi
     return
   fi
   log "creating AVD $name"
-  local pkg="system-images;android-${API};${IMAGE};${ABI}"
   if [ ! -d "$SDK/system-images/android-${API}/${IMAGE}/${ABI}" ]; then
     log "installing $pkg"
     yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "$pkg" >/dev/null
@@ -112,7 +127,9 @@ cmd_up() {
   ensure_avd
   local logfile="$STATE/emulator-$PORT.log"
   detect_accel
-  log "booting $(avd_name) on port $PORT ($ACCEL)"
+  local note=""
+  [ "$TRANSLATION" = 1 ] && note=", arm64 translation"
+  log "booting $(avd_name) on port $PORT ($ACCEL$note)"
   # shellcheck disable=SC2086
   nohup "$EMULATOR" -avd "$(avd_name)" \
     -port "$PORT" -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
@@ -195,11 +212,17 @@ cmd_status() {
   "$ADB" devices -l
   local s
   for s in $("$ADB" devices | awk '/^emulator-/{print $1}'); do
-    printf '%s: android=%s sdk=%s abi=%s boot=%s\n' "$s" \
-      "$("$ADB" -s "$s" shell getprop ro.build.version.release 2>/dev/null | tr -d '\r')" \
-      "$("$ADB" -s "$s" shell getprop ro.build.version.sdk 2>/dev/null | tr -d '\r')" \
-      "$("$ADB" -s "$s" shell getprop ro.product.cpu.abi 2>/dev/null | tr -d '\r')" \
-      "$("$ADB" -s "$s" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
+    local abi list bridge arm64
+    abi=$(timeout 20 "$ADB" -s "$s" shell timeout 15 getprop ro.product.cpu.abi 2>/dev/null | tr -d '\r')
+    list=$(timeout 20 "$ADB" -s "$s" shell timeout 15 getprop ro.product.cpu.abilist 2>/dev/null | tr -d '\r')
+    bridge=$(timeout 20 "$ADB" -s "$s" shell timeout 15 getprop ro.dalvik.vm.native.bridge 2>/dev/null | tr -d '\r')
+    arm64=native
+    case "$abi" in x86*) case ",$list," in *,arm64-v8a,*) arm64=translated ;; esac ;; esac
+    printf '%s: android=%s sdk=%s abi=%s abilist=%s arm64=%s bridge=%s boot=%s\n' "$s" \
+      "$(timeout 20 "$ADB" -s "$s" shell timeout 15 getprop ro.build.version.release 2>/dev/null | tr -d '\r')" \
+      "$(timeout 20 "$ADB" -s "$s" shell timeout 15 getprop ro.build.version.sdk 2>/dev/null | tr -d '\r')" \
+      "$abi" "$list" "$arm64" "${bridge:-none}" \
+      "$(timeout 20 "$ADB" -s "$s" shell timeout 15 getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
   done
 }
 
