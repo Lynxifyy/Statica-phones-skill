@@ -39,7 +39,7 @@
     <div>
       <div id="screen">
         <img id="stream" data-live="1" alt="streaming…" src="">
-        <div style="position:absolute;top:8px;right:8px;z-index:6;background:rgba(0,8,14,.7);border:1px solid var(--green);color:var(--green);font-size:10px;padding:2px 8px;pointer-events:none">LIVE · MJPEG / stills</div>
+        <div style="position:absolute;top:8px;right:8px;z-index:6;background:rgba(0,8,14,.7);border:1px solid var(--green);color:var(--green);font-size:10px;padding:2px 8px;pointer-events:none">LIVE · MJPEG / PNG</div>
         <div id="logOverlay" class="min"><div class="bar" style="pointer-events:auto;cursor:pointer" id="overlayBar">
           <b style="color:var(--green);font-size:11px">LOGCAT ▾</b><span style="color:var(--dim)">livelog</span>
         </div><div id="overlayBody"></div></div>
@@ -268,6 +268,14 @@ async function init() {
     $("#screen").style.display = "";
     const img = $("#stream");
     img.dataset.live = "1";
+    let gotFrame = false;
+    img.onload = () => { gotFrame = true; };
+    img.onerror = () => {
+      if (img.dataset.live) {
+        img.dataset.live = "";
+        $msg(`stream unavailable on <span class="ok">${DEV}</span> — using still frames`);
+      }
+    };
     // Wake and unlock before the first MJPEG frame; a sleeping TCG guest
     // captures as a black frame and some browsers keep that first frame.
     await postDevice(DEV, "key", { key: 224 }).catch(() => {});
@@ -280,7 +288,7 @@ async function init() {
     // If MJPEG never delivers a first frame (slow TCG guest or a browser
     // that refuses multipart/x-mixed-replace), fall back to periodic stills.
     setTimeout(() => {
-      if (img.dataset.live) {
+      if (img.dataset.live && !gotFrame && !img.naturalWidth) {
         img.dataset.live = "";
         $msg(`stream slow on <span class="ok">${DEV}</span> — using still frames`);
       }
