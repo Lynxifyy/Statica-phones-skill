@@ -18,17 +18,17 @@ import base64
 import hashlib
 import io
 import json
-import shlex
 import os
 import re
-import shutil
-import signal
+import shlex
 import struct
 import subprocess
-import sys
+import tempfile
 import threading
 import time
 import urllib.parse
+import xml.etree.ElementTree as ET
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
@@ -43,9 +43,6 @@ SITE = ROOT / "site"
 DATA = ROOT / "data"
 DEVICES_FILE = DATA / "devices.json"
 USAGE_FILE = DATA / "usage.json"
-LOG_BUF = {}          # serial -> deque of logcat lines
-LOG_LOCKS = {}
-
 def _find_android_home() -> Path:
     for env in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
         v = os.environ.get(env)
@@ -171,16 +168,23 @@ def create_device(did: str, typ: str, memory: Optional[int] = None, cores: Optio
     p = PROFILES.get(typ)
     if not p:
         raise ValueError(f"unknown device type {typ!r}")
+    existing = load_devices()
+    if did in existing:
+        raise ValueError(f"device id {did!r} already exists")
+    if any(x.get("type") == typ for x in existing.values()):
+        raise ValueError(f"device type {typ!r} is already registered")
     avd = p["avd"]
     with _lock:
         rc, out = sh([str(AVDMANAGER), "create", "avd", "-n", avd, "-k",
-                      f"system-images;android-35;default;x86_64", "-d", p["profile"]],
+                      "system-images;android-35;default;x86_64", "-d", p["profile"]],
                      timeout=180, env=TCG_ENV)
     if rc != 0 and "already exists" not in out:
         sh([str(AVDMANAGER), "delete", "avd", "-n", avd], env=TCG_ENV)
         rc, out = sh([str(AVDMANAGER), "create", "avd", "-n", avd, "-k",
-                      f"system-images;android-35;default;x86_64", "-d", p["profile"]],
+                      "system-images;android-35;default;x86_64", "-d", p["profile"]],
                      timeout=180, env=TCG_ENV)
+    if rc != 0:
+        raise ValueError(f"avdmanager create failed: {out.strip()[:300]}")
     cfg = ANDROID_AVD_HOME / f"{avd}.avd" / "config.ini"
     if cfg.exists():
         fix_gpu_config(cfg, memory or p["memory"])
@@ -240,12 +244,15 @@ def activate(did: str) -> dict:
         return dev
     if is_running(dev):
         dev["status"] = device_status(dev)
-        save_devices(load_devices())
+        devices = load_devices()
+        devices[did] = dev
+        save_devices(devices)
         return dev
     STATE.mkdir(parents=True, exist_ok=True)
     out = STATE / f"emulator-{dev['port']}.log"
+    accel = "on" if Path("/dev/kvm").exists() else "off"
     cmd = [str(EMULATOR), "-avd", dev["avd"], "-no-window", "-gpu", "swiftshader_indirect",
-           "-no-boot-anim", "-no-audio", "-accel", "off", "-port", str(dev["port"]),
+           "-no-boot-anim", "-no-audio", "-accel", accel, "-port", str(dev["port"]),
            "-no-snapshot-save", "-memory", str(dev["memory"]), "-cores", str(dev["cores"]),
            "-wipe-data" if dev.get("wipe") else "-no-snapshot"]
     dev["wipe"] = False
@@ -269,8 +276,11 @@ def deactivate(did: str) -> dict:
     if dev is None:
         raise ValueError(f"no device {did}")
     if dev.get("serial"):
-        if ":" in dev["serial"]:
-            sh([str(ADB), "disconnect", dev["serial"]], timeout=15)
+        serial = dev["serial"]
+        if serial.startswith("emulator-"):
+            adb(dev, "emu", "kill")
+        elif ":" in serial:
+            sh([str(ADB), "disconnect", serial], timeout=15)
         dev["status"] = device_status(dev)
         devices = load_devices(); devices[did] = dev; save_devices(devices)
         return dev
@@ -350,8 +360,10 @@ def _usage_loop(stop: threading.Event) -> None:
     while not stop.is_set():
         try:
             for dev in load_devices().values():
+                key = dev.get("avd")
+                if not key:
+                    continue
                 st = proc_stats(dev)
-                key = dev["avd"]
                 u = load_usage()
                 rec = u.setdefault(key, {"minutes": 0.0, "cpu_sec": 0.0, "peak_ram_kb": 0})
                 prev = last_cpu.get(key)
@@ -366,6 +378,41 @@ def _usage_loop(stop: threading.Event) -> None:
 
 
 # ---------------------------------------------------------------- logcat buffer
+UI_ATTRS = ("text", "content-desc", "resource-id", "class", "package", "bounds",
+            "clickable", "long-clickable", "scrollable", "checkable", "checked",
+            "enabled", "selected", "focused", "password")
+
+
+def parse_ui(xml: str) -> list:
+    """Flatten uiautomator XML while keeping depth and interaction flags."""
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return []
+    nodes = []
+
+    def walk(parent, depth):
+        for child in parent.findall("node"):
+            node = {k: child.get(k) for k in UI_ATTRS if child.get(k) is not None}
+            node["depth"] = depth
+            node["label"] = node.get("text") or node.get("content-desc") or node.get("resource-id") or ""
+            nodes.append(node)
+            walk(child, depth + 1)
+
+    walk(root, 0)
+    return nodes
+
+
+def read_remote(d, path: str, tries: int = 3) -> str:
+    """Read a guest file, retrying the transient permission race after a dump."""
+    for _ in range(tries):
+        rc, out = sh([str(ADB), "-s", serial_of(d), "exec-out", "cat", path], timeout=30)
+        if rc == 0 and "<hierarchy" in out:
+            return out
+        time.sleep(0.3)
+    return ""
+
+
 def logcat_tail(d, lines=500):
     rc, out = adb(d, "logcat", "-d", "-v", "time")
     if rc != 0:
@@ -373,26 +420,10 @@ def logcat_tail(d, lines=500):
     return "\n".join(out.splitlines()[-lines:])
 
 
-def logcat_stream(did: str):
-    """Generator yielding logcat lines for a device, one line at a time."""
-    dev = device(did)
-    if dev is None:
-        return
-    adb(dev, "logcat", "-c")
-    proc = subprocess.Popen([str(ADB), "-s", serial_of(dev), "logcat", "-v", "time"],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
-    try:
-        for line in proc.stdout:
-            if not line or not line.strip():
-                continue
-            yield line.rstrip("\n")
-    finally:
-        proc.terminate()
-
-
 # ---------------------------------------------------------------- screencap streaming
 _SCREEN_LOCK = threading.Lock()
 _SCREEN_CACHE = {}
+_REC_LOCK = threading.Lock()
 
 
 def screencap_png(d) -> Optional[bytes]:
@@ -441,24 +472,6 @@ def screencap_jpeg(d) -> Optional[bytes]:
             return None
 
 
-def png_to_jpeg(png: bytes) -> Optional[bytes]:
-    """Convert one screencap frame to JPEG when Pillow is installed.
-
-    The control plane stays stdlib-only: without Pillow the multipart stream
-    keeps serving PNG parts, which browsers still display.
-    """
-    if Image is None:
-        return None
-    try:
-        with Image.open(io.BytesIO(png)) as im:
-            rgb = im.convert("RGB")
-            out = io.BytesIO()
-            rgb.save(out, format="JPEG", quality=int(os.environ.get("STATICA_MJPEG_QUALITY", "70")))
-            return out.getvalue()
-    except Exception:
-        return None
-
-
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -498,22 +511,48 @@ def tap_input(d, x: int, y: int) -> None:
     adb(d, "shell", "input", "tap", str(int(x)), str(int(y)))
 
 
+def record_sizes(d) -> list:
+    w, h = physical_size(d)
+    out = []
+    for short in (720, 480):
+        if w <= h:
+            rw, rh = short, round(h * short / max(1, w))
+        else:
+            rw, rh = round(w * short / max(1, h)), short
+        rw -= rw % 2
+        rh -= rh % 2
+        if rw >= 2 and rh >= 2:
+            out.append(f"{rw}x{rh}")
+    return out
+
+
 def record_clip(d, seconds: int) -> Optional[bytes]:
     """screenrecord -> pull bytes -> cache under data/<id>-rec.mp4 for download."""
+    seconds = max(1, int(seconds))
     serial = serial_of(d)
     remote = "/sdcard/statica-rec.mp4"
-    rc, _ = sh([str(ADB), "-s", serial, "shell", "screenrecord",
-                "--time-limit", str(seconds), "--bit-rate", "4000000", remote],
-               timeout=seconds + 40)
-    if rc != 0:
+    with _REC_LOCK:
+        for size in record_sizes(d):
+            for _attempt in range(2):
+                sh([str(ADB), "-s", serial, "shell", "rm", "-f", remote])
+                rc, _ = sh([str(ADB), "-s", serial, "shell", "screenrecord",
+                            "--size", size, "--time-limit", str(seconds),
+                            "--bit-rate", "4000000", remote],
+                           timeout=seconds + 40)
+                if rc != 0:
+                    continue
+                try:
+                    r = subprocess.run([str(ADB), "-s", serial, "exec-out", "cat", remote],
+                                       capture_output=True, timeout=seconds + 40)
+                except (subprocess.TimeoutExpired, OSError):
+                    continue
+                if r.returncode == 0 and r.stdout:
+                    (DATA / f"{d.get('id')}-rec.mp4").write_bytes(r.stdout)
+                    sh([str(ADB), "-s", serial, "shell", "rm", "-f", remote])
+                    return r.stdout
+                time.sleep(0.5)
+        sh([str(ADB), "-s", serial, "shell", "rm", "-f", remote])
         return None
-    r = subprocess.run([str(ADB), "-s", serial, "exec-out", "cat", remote],
-                       capture_output=True, timeout=seconds + 40)
-    if r.returncode != 0 or not r.stdout:
-        return None
-    (DATA / f"{d.get('id')}-rec.mp4").write_bytes(r.stdout)
-    sh([str(ADB), "-s", serial, "shell", "rm", "-f", remote])
-    return r.stdout
 
 
 def physical_size(d):
@@ -550,19 +589,24 @@ def type_text(d, text: str) -> None:
     adb(d, "shell", f"input text {shlex.quote(text.replace(' ', '%s'))}")
 
 
-def perf_preset(d, res: Optional[str], fps: Optional[str]) -> None:
+def perf_preset(d, res: Optional[str], fps: Optional[str]) -> bool:
     """wm size/density + refresh-rate caps — mirrors `statica game res/fps`."""
     serial = serial_of(d)
     cmds = []
     if res == "low":
         w, h = physical_size(d)
         dens = physical_density(d)
-        # Keep the device's aspect ratio: a tablet must not become a phone.
-        cmds += [["shell", "wm", "size", f"{max(320, w * 2 // 3)}x{max(320, h * 2 // 3)}"],
-                 ["shell", "wm", "density", str(max(120, dens * 2 // 3))]]
+        # 720 px on the short side, preserving the device's aspect ratio.
+        short = max(1, min(w, h))
+        lw = max(320, round(w * 720 / short))
+        lh = max(320, round(h * 720 / short))
+        cmds += [["shell", "wm", "size", f"{lw}x{lh}"],
+                 ["shell", "wm", "density", str(max(120, round(dens * 720 / short)))]]
     elif res == "high":
         cmds += [["shell", "wm", "size", "reset"], ["shell", "wm", "density", "reset"]]
     if fps and fps != "none":
+        if not re.fullmatch(r"\d{1,3}", fps):
+            return False
         for k in ("min_refresh_rate", "max_refresh_rate", "peak_refresh_rate"):
             cmds.append(["shell", "settings", "put", "system", k, fps])
         cmds.append(["shell", "settings", "put", "global", "game_driver_fps_cap", fps])
@@ -570,15 +614,11 @@ def perf_preset(d, res: Optional[str], fps: Optional[str]) -> None:
         for k in ("min_refresh_rate", "max_refresh_rate", "peak_refresh_rate"):
             cmds.append(["shell", "settings", "delete", "system", k])
         cmds.append(["shell", "settings", "delete", "global", "game_driver_fps_cap"])
+    ok = True
     for c in cmds:
-        sh([str(ADB), "-s", serial] + c, timeout=20)
-
-
-callbacks = {}
-
-
-def register_control(key: str, fn) -> None:
-    callbacks[key] = fn
+        rc, _ = sh([str(ADB), "-s", serial] + c, timeout=20)
+        ok = ok and rc == 0
+    return ok
 
 
 # ---------------------------------------------------------------- HTTP plumbing
@@ -589,6 +629,16 @@ MIME = {
     ".mp4": "video/mp4", ".webm": "video/webm", ".ogg": "audio/ogg",
     ".woff2": "font/woff2", ".json": "application/json",
 }
+
+
+def _safe_path(root: Path, relative: str) -> Optional[Path]:
+    """Resolve a request path and reject anything outside the allowed root."""
+    try:
+        base = root.resolve()
+        target = (base / relative.lstrip("/")).resolve()
+        return target if target.is_relative_to(base) else None
+    except (OSError, RuntimeError):
+        return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -614,9 +664,22 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, code=200):
         self._send(code, json.dumps(obj, default=str), "application/json; charset=utf-8")
 
-    def _serve_file(self, path: Path):
+    def _serve_file(self, path: Optional[Path], root: Optional[Path] = None):
+        if path is None:
+            self._send(404, "not found")
+            return
         if path.is_dir():
             path = path / "index.html"
+        if root is not None:
+            try:
+                root = root.resolve()
+                path = path.resolve()
+                if not path.is_relative_to(root):
+                    self._send(404, "not found")
+                    return
+            except (OSError, RuntimeError):
+                self._send(404, "not found")
+                return
         if not path.is_file():
             self._send(404, "not found")
             return
@@ -632,11 +695,11 @@ class Handler(BaseHTTPRequestHandler):
         # ---- static site + recorded clips
         if path != "/api" and not path.startswith("/api/"):
             if path == "/":
-                self._serve_file(SITE / "index.html")
+                self._serve_file(_safe_path(SITE, "index.html"), SITE)
             elif path.startswith("/rec/"):
-                self._serve_file(DATA / path[len("/rec/"):])
+                self._serve_file(_safe_path(DATA, path[len("/rec/"):]), DATA)
             else:
-                self._serve_file(SITE / path.lstrip("/"))
+                self._serve_file(_safe_path(SITE, path.lstrip("/")), SITE)
             return
 
         parts = path.split("/")                    # /api/...
@@ -669,6 +732,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not d:
                         self._json({"error": "no such device"}, 404); return
                     self._json({"id": did, "status": device_status(d)})
+                    return
                 elif what == "shot":
                     d = device(did)
                     if not d:
@@ -690,16 +754,49 @@ class Handler(BaseHTTPRequestHandler):
                 d = device(did)
                 if not d:
                     self._json({"error": "no such device"}, 404); return
+                if what in ("shot", "stream.mjpg", "ui", "logcat.lines", "pty") and not is_running(d):
+                    self._json({"error": "device stopped"}, 503); return
                 if what == "stream.mjpg":
                     self._mjpg(d)
                 elif what == "pty":
                     self._pty(d, q)
+                elif what == "ui":
+                    xml = ""
+                    for attempt in range(2):
+                        rc, _ = sh([str(ADB), "-s", serial_of(d), "shell", "uiautomator",
+                                    "dump", "/data/local/tmp/statica-ui.xml"], timeout=60)
+                        xml = read_remote(d, "/data/local/tmp/statica-ui.xml") if rc == 0 else ""
+                        if "<hierarchy" in xml:
+                            break
+                        if attempt == 0:
+                            time.sleep(1)
+                    if "<hierarchy" not in xml:
+                        self._json({"error": "uiautomator dump failed"}, 503)
+                    else:
+                        nodes = parse_ui(xml)
+                        self._json({"xml": xml, "nodes": nodes, "count": len(nodes)})
                 elif what == "logcat.lines":
-                    self._json({"lines": logcat_tail(d, int(q.get("lines", ["200"])[0]))})
+                    try:
+                        lines = int(q.get("lines", ["200"])[0])
+                    except ValueError:
+                        self._json({"error": "lines must be an integer"}, 400)
+                        return
+                    self._json({"lines": logcat_tail(d, max(1, min(lines, 5000)))})
                 else:
                     self._json({"error": "unknown api"}, 404)
                 return
         self._send(404, "not found")
+
+    def _body_json(self, body: bytes):
+        try:
+            obj = json.loads(body or b"{}")
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            self._json({"error": f"invalid json: {e}"}, 400)
+            return None
+        if not isinstance(obj, dict):
+            self._json({"error": "json body must be an object"}, 400)
+            return None
+        return obj
 
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
@@ -711,8 +808,15 @@ class Handler(BaseHTTPRequestHandler):
         d = device(did)
         if not d and what not in ("connect", "create"):
             self._json({"error": "no such device"}, 404); return
-        ln = int(self.headers.get("Content-Length") or 0)
+        try:
+            ln = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._json({"error": "invalid content length"}, 400)
+            return
         body = self.rfile.read(ln) if ln else b""
+        if d is not None and what not in ("activate", "deactivate", "wipe", "create", "connect") and not is_running(d):
+            self._json({"error": "device stopped"}, 503)
+            return
         if what == "logcat.clear":
             adb(d, "logcat", "-c")
             self._json({"ok": True})
@@ -721,25 +825,37 @@ class Handler(BaseHTTPRequestHandler):
         elif what == "deactivate":
             self._json(deactivate(did))
         elif what == "wipe":
+            if d.get("serial"):
+                self._json({"error": "external devices cannot be wiped"}, 400)
+                return
             d["wipe"] = True
             devices = load_devices(); devices[did] = d; save_devices(devices)
             self._json({"ok": True, "note": "will wipe data on next activation"})
         elif what == "create":
-            typ = q.get("type", ["phone"])[0]
+            data = self._body_json(body) if body.strip() else {}
+            if data is None:
+                return
             try:
-                dev = create_device(did, typ)
+                typ = str(data.get("type") or q.get("type", ["phone"])[0])
+                memory = int(data.get("memory") or q.get("memory", ["0"])[0]) or None
+                cores = int(data.get("cores") or q.get("cores", ["0"])[0]) or None
+                dev = create_device(did, typ, memory, cores)
                 self._json(dev)
-            except ValueError as e:
+            except (TypeError, ValueError) as e:
                 self._json({"error": str(e)}, 400)
         elif what == "connect":
-            data = json.loads(body or b"{}")
+            data = self._body_json(body)
+            if data is None:
+                return
             try:
                 self._json(connect_device(did, str(data.get("serial") or q.get("serial", [""])[0])))
             except ValueError as e:
                 self._json({"error": str(e)}, 400)
         elif what == "tap":
             try:
-                data = json.loads(body or b"{}")
+                data = self._body_json(body)
+                if data is None:
+                    return
                 # normalized 0..1 coordinates
                 scr = screen_size(d)
                 x, y = data["x"] / 100.0 * scr[0], data["y"] / 100.0 * scr[1]
@@ -748,27 +864,48 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._json({"error": str(e)}, 400)
         elif what == "key":
-            data = json.loads(body or b"{}")
-            adb(d, "shell", "input", "keyevent", str(data.get("key", 4)))
+            data = self._body_json(body)
+            if data is None:
+                return
+            try:
+                key = int(data.get("key", 4))
+            except (TypeError, ValueError):
+                self._json({"error": "key must be an integer keycode"}, 400)
+                return
+            adb(d, "shell", "input", "keyevent", str(key))
             self._json({"ok": True})
         elif what == "swipe":
-            data = json.loads(body or b"{}")
-            scr = screen_size(d)
-            x1 = data.get("x1", 50) / 100.0 * scr[0]; y1 = data.get("y1", 50) / 100.0 * scr[1]
-            x2 = data.get("x2", 50) / 100.0 * scr[0]; y2 = data.get("y2", 50) / 100.0 * scr[1]
+            data = self._body_json(body)
+            if data is None:
+                return
+            try:
+                vals = [float(data.get(k, 50)) for k in ("x1", "y1", "x2", "y2")]
+                scr = screen_size(d)
+                x1, y1, x2, y2 = (vals[0] / 100.0 * scr[0], vals[1] / 100.0 * scr[1],
+                                  vals[2] / 100.0 * scr[0], vals[3] / 100.0 * scr[1])
+            except (TypeError, ValueError):
+                self._json({"error": "swipe coordinates must be numbers"}, 400)
+                return
             adb(d, "shell", "input", "swipe", str(int(x1)), str(int(y1)), str(int(x2)), str(int(y2)))
             self._json({"ok": True})
         elif what == "text":
-            data = json.loads(body or b"{}")
+            data = self._body_json(body)
+            if data is None:
+                return
             try:
-                type_text(d, str(data.get("text", "")))
+                type_text(d, str(data.get("text") or ""))
             except ValueError as e:
                 self._json({"error": str(e)}, 400)
                 return
             self._json({"ok": True})
         elif what == "launch":
-            data = json.loads(body or b"{}")
-            pkg = data.get("package", "")
+            data = self._body_json(body)
+            if data is None:
+                return
+            pkg = str(data.get("package") or "").strip()
+            if not pkg:
+                self._json({"error": "package required"}, 400)
+                return
             rc, out = sh([str(ADB), "-s", serial_of(d), "shell", "monkey", "-p", pkg,
                           "-c", "android.intent.category.LAUNCHER", "1"], timeout=60)
             self._json({"ok": rc == 0, "out": out.splitlines()[-1] if out else ""})
@@ -776,18 +913,28 @@ class Handler(BaseHTTPRequestHandler):
             pkg = self._install_apk(d, body, self.headers.get("X-Filename", "app.apk"))
             self._json({"ok": bool(pkg), "package": pkg} if pkg else {"error": "install failed"}, 200 if pkg else 400)
         elif what == "record":
-            data = json.loads(body or b"{}")
-            secs = max(2, min(int(data.get("seconds", 8)), 60))
+            data = self._body_json(body)
+            if data is None:
+                return
+            try:
+                secs = max(2, min(int(data.get("seconds", 8)), 60))
+            except (TypeError, ValueError):
+                self._json({"error": "seconds must be an integer"}, 400)
+                return
             if record_clip(d, secs) is None:
                 self._json({"error": "record failed"}, 400)
             else:
                 self._json({"ok": True, "seconds": secs, "url": f"/rec/{did}-rec.mp4"})
         elif what == "perf":
-            data = json.loads(body or b"{}")
-            perf_preset(d, data.get("res"), str(data.get("fps") or "") or None)
-            self._json({"ok": True})
+            data = self._body_json(body)
+            if data is None:
+                return
+            ok = perf_preset(d, data.get("res"), str(data.get("fps") or "") or None)
+            self._json({"ok": ok}, 200 if ok else 500)
         elif what == "shell":
-            data = json.loads(body or b"{}")
+            data = self._body_json(body)
+            if data is None:
+                return
             cmd = str(data.get("cmd") or "")
             if not cmd.strip():
                 self._json({"error": "empty command"}, 400); return
@@ -798,25 +945,55 @@ class Handler(BaseHTTPRequestHandler):
 
     def _install_apk(self, d, body: bytes, filename: str) -> Optional[str]:
         name = os.path.basename(urllib.parse.unquote(filename or "app.apk")) or "app.apk"
-        apk = DATA / f"upload-{int(time.time())}-{name}"
+        apk = DATA / f"upload-{time.time_ns()}-{name}"
         apk.write_bytes(body)
-        pkg = apk_package(apk)
-        # A ~480 MB APK under TCG can take several minutes.
-        rc, out = sh([str(ADB), "-s", serial_of(d), "install", "-r", "-g", "-t", str(apk)], timeout=900)
-        if rc != 0 or "Success" not in out:
-            log(f"install failed for {name}: {out.strip()[:400]}")
-            apk.unlink(missing_ok=True)
+        suffix = Path(name).suffix.lower()
+        tmpdir: Optional[tempfile.TemporaryDirectory] = None
+        try:
+            if suffix in (".apks", ".xapk"):
+                tmpdir = tempfile.TemporaryDirectory(prefix="statica-bundle-")
+                files = []
+                with zipfile.ZipFile(apk) as z:
+                    for info in z.infolist():
+                        if info.is_dir() or not info.filename.lower().endswith(".apk"):
+                            continue
+                        # Flatten members: archives are untrusted and must not
+                        # be allowed to choose an extraction path.
+                        dest = Path(tmpdir.name) / f"{len(files):03d}-{Path(info.filename).name}"
+                        dest.write_bytes(z.read(info))
+                        files.append(dest)
+                if not files:
+                    log(f"bundle {name} contains no APKs")
+                    return None
+                pkg = apk_package(files[0])
+                cmd = [str(ADB), "-s", serial_of(d), "install-multiple", "-r", "-g", "-t"] + [str(f) for f in files]
+                rc, out = sh(cmd, timeout=900)
+            else:
+                pkg = apk_package(apk)
+                # A ~480 MB APK under TCG can take several minutes.
+                rc, out = sh([str(ADB), "-s", serial_of(d), "install", "-r", "-g", "-t", str(apk)], timeout=900)
+            if rc != 0 or "Success" not in out:
+                log(f"install failed for {name}: {out.strip()[:400]}")
+                return None
+            if not pkg:
+                r = sh([str(ADB), "-s", serial_of(d), "shell", "pm", "list", "packages", "-3"])
+                if r[0] == 0:
+                    lines = [ln.split("package:")[-1].strip() for ln in r[1].splitlines() if ln.startswith("package:")]
+                    pkg = lines[-1] if lines else None
+            return pkg
+        except (zipfile.BadZipFile, OSError) as e:
+            log(f"install failed for {name}: {e}")
             return None
-        if not pkg:
-            r = sh([str(ADB), "-s", serial_of(d), "shell", "pm", "list", "packages", "-3"])
-            if r[0] == 0:
-                lines = [ln.split("package:")[-1].strip() for ln in r[1].splitlines() if ln.startswith("package:")]
-                pkg = lines[-1] if lines else None
-        apk.unlink(missing_ok=True)
-        return pkg
+        finally:
+            apk.unlink(missing_ok=True)
+            if tmpdir is not None:
+                tmpdir.cleanup()
 
 
     def _mjpg(self, d):
+        if not is_running(d):
+            self._send(503, "device not running")
+            return
         log(f"mjpg start for {d.get('id')}")
         _SCREEN_CACHE.pop(serial_of(d), None)
         # HTTP/1.1 + explicit part lengths let Chrome keep reading frames;
@@ -826,27 +1003,40 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=stframe")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "keep-alive")
         self.end_headers()
         try:
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
         while is_running(d):
-            jpeg = screencap_jpeg(d)
-            png = None if jpeg else screencap_png(d)
-            body = jpeg or png
-            if body:
-                ctype = b"image/jpeg" if jpeg else b"image/png"
-                try:
-                    part = (b"--stframe\r\nContent-Type: " + ctype +
-                            b"\r\nContent-Length: " + str(len(body)).encode() +
-                            b"\r\n\r\n" + body + b"\r\n")
-                    self.wfile.write(part)
-                    self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError, OSError):
-                    break
-            else:
-                time.sleep(2)
+            # JPEG needs Pillow; without it send PNG parts. Chrome renders
+            # both, so the console keeps a live stream on a bare host.
+            frame = screencap_jpeg(d)
+            ctype = b"image/jpeg"
+            if not frame:
+                frame = screencap_png(d)
+                ctype = b"image/png"
+            if not frame:
+                time.sleep(1)
+                continue
+            try:
+                part = (b"--stframe\r\nContent-Type: " + ctype +
+                        b"\r\nContent-Length: " + str(len(frame)).encode() +
+                        b"\r\n\r\n" + frame + b"\r\n")
+                self.wfile.write(part)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                break
+            # Yield between frames so /shot and /ui are not starved by a
+            # tight TCG capture loop.
+            time.sleep(0.75)
+        try:
+            self.wfile.write(b"--stframe--\r\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        self.close_connection = True
 
     def _pty(self, d, q):
         """Bridge a real adb PTY to one browser WebSocket.
@@ -946,8 +1136,10 @@ def aapt2() -> Optional[Path]:
     bt = ANDROID_HOME / "build-tools"
     if not bt.is_dir():
         return None
-    cands = sorted((p / "aapt2") for p in bt.iterdir() if (p / "aapt2").is_file())
-    return cands[-1] if cands else None
+    cands = [(p / "aapt2") for p in bt.iterdir() if (p / "aapt2").is_file()]
+    if not cands:
+        return None
+    return max(cands, key=lambda p: tuple(int(x) for x in re.findall(r"\d+", p.parent.name)))
 
 
 def apk_package(apk: Path) -> Optional[str]:
