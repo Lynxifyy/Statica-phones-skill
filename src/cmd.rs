@@ -120,13 +120,29 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
         ));
     }
     if let Ok(adb) = Adb::new(&g.serial()) {
-        if adb.alive() && adb.booted() {
+        if adb.alive() && adb.booted() && !o.wipe {
             log(&format!("{} already booted", g.serial()));
             ctx.emit(
                 &g.serial(),
                 &format!("{{\"serial\":{},\"booted\":true,\"reused\":true}}", jstr(&g.serial())),
             );
             return Ok(());
+        }
+        if adb.alive() && !o.wipe {
+            log(&format!("{} is already booting; waiting instead of starting a duplicate", g.serial()));
+            avd::wait_boot(&adb, Duration::from_secs(o.timeout), Some(g.port))?;
+            avd::configure(&adb, o.bluetooth);
+            ctx.emit(
+                &g.serial(),
+                &format!("{{\"serial\":{},\"booted\":true,\"reused\":true}}", jstr(&g.serial())),
+            );
+            return Ok(());
+        }
+        if adb.alive() && o.wipe {
+            log(&format!("stopping {} for --wipe", g.serial()));
+            if !avd::stop(g.port) {
+                return Err(format!("could not stop {} for --wipe", g.serial()));
+            }
         }
     }
     avd::ensure_avd(&g)?;
@@ -242,10 +258,9 @@ pub fn pool(
             }
             let body = rows.concat();
             ctx.emit(
-                &format!("pool up: {count} guest(s) from {base_port}"),
+                &format!("pool up: {count} guest(s) from {base_port}\n{body}"),
                 &format!("{{\"pool\":\"up\",\"count\":{count},\"base_port\":{base_port}}}"),
             );
-            let _ = body;
             Ok(())
         }
         "down" => {
@@ -293,7 +308,7 @@ pub fn pool(
 }
 
 pub fn down(ctx: &Ctx, all: bool, save: bool) -> Result<(), String> {
-    if save && !all {
+    if save {
         if let Ok(adb) = ctx.adb() {
             match avd::save_snapshot(&adb) {
                 Ok(()) => log("saved quick-boot snapshot"),
@@ -562,6 +577,7 @@ fn import_packs(adb: &Adb, packs: &[PathBuf]) -> Result<usize, String> {
         adb.out(&["push", &f.display().to_string(), &dest])?;
         // Minecraft registers VIEW filters for these extensions; the app shows
         // its own import confirmation.
+        let uri = shq(&format!("file://{dest}"));
         let _ = adb.out(&[
             "shell",
             "am",
@@ -569,7 +585,7 @@ fn import_packs(adb: &Adb, packs: &[PathBuf]) -> Result<usize, String> {
             "-a",
             "android.intent.action.VIEW",
             "-d",
-            &format!("file://{dest}"),
+            &uri,
             "-t",
             "application/octet-stream",
         ]);
@@ -738,7 +754,7 @@ pub fn uninstall(ctx: &Ctx, pkg: &str) -> Result<(), String> {
 
 pub fn clear(ctx: &Ctx, pkg: &str) -> Result<(), String> {
     let adb = ctx.adb()?;
-    let out = adb.sh(&format!("pm clear {pkg}"))?;
+    let out = adb.sh(&format!("pm clear {}", shq(pkg)))?;
     ctx.emit(&out, &format!("{{\"cleared\":{},\"result\":{}}}", jstr(pkg), jstr(&out)));
     Ok(())
 }
@@ -826,7 +842,7 @@ pub fn launch(ctx: &Ctx, pkg: &str, timeout: u64) -> Result<(), String> {
 
 pub fn force_stop(ctx: &Ctx, pkg: &str) -> Result<(), String> {
     let adb = ctx.adb()?;
-    adb.sh(&format!("am force-stop {pkg}"))?;
+    adb.sh(&format!("am force-stop {}", shq(pkg)))?;
     ctx.emit(&format!("stopped {pkg}"), &format!("{{\"stopped\":{}}}", jstr(pkg)));
     Ok(())
 }
@@ -964,7 +980,7 @@ fn shell_bounded(adb: &Adb, cmd: &str, secs: u64) -> bool {
 /// callers can decide to surface whatever partial data exists.
 pub fn ui_dump(adb: &Adb, timeout: Duration) -> Result<(String, bool), String> {
     // A stale dump from an earlier run must never pass as this run's tree.
-    let _ = adb.sh("rm -f /sdcard/statica-ui.xml >/dev/null 2>&1");
+    let _ = adb.sh("rm -f /data/local/tmp/statica-ui.xml >/dev/null 2>&1");
     let start = Instant::now();
     let mut last: Option<String> = None;
     let mut timed_out = false;
@@ -980,10 +996,10 @@ pub fn ui_dump(adb: &Adb, timeout: Duration) -> Result<(String, bool), String> {
         // --compressed shrinks huge trees enough that uiautomator can finish.
         let finished = shell_bounded(
             adb,
-            "uiautomator dump --compressed /sdcard/statica-ui.xml >/dev/null 2>&1",
+            "uiautomator dump --compressed /data/local/tmp/statica-ui.xml >/dev/null 2>&1",
             remain,
         );
-        if let Ok(bytes) = adb.exec_out(&["exec-out", "cat", "/sdcard/statica-ui.xml"]) {
+        if let Ok(bytes) = adb.exec_out(&["exec-out", "cat", "/data/local/tmp/statica-ui.xml"]) {
             let xml = String::from_utf8_lossy(&bytes).to_string();
             if xml.contains("<hierarchy") {
                 if finished {
@@ -1125,9 +1141,9 @@ pub fn tap(ctx: &Ctx, x: i32, y: i32) -> Result<(), String> {
     Ok(())
 }
 
-pub fn tap_text(ctx: &Ctx, query: &str) -> Result<(), String> {
+pub fn tap_text(ctx: &Ctx, query: &str, timeout_s: u64) -> Result<(), String> {
     let adb = ctx.adb()?;
-    let (xml, _trunc) = ui_dump(&adb, Duration::from_secs(20))?;
+    let (xml, _trunc) = ui_dump(&adb, Duration::from_secs(timeout_s.max(5)))?;
     let nodes = ui::parse(&xml);
     let node = ui::find(&nodes, query)
         .ok_or_else(|| format!("no node matching {query:?} on screen"))?;
@@ -1226,22 +1242,24 @@ pub fn key(ctx: &Ctx, name: &str) -> Result<(), String> {
         "DPAD_LEFT" => "21".to_string(),
         "DPAD_RIGHT" => "22".to_string(),
         "DPAD_CENTER" => "23".to_string(),
-        other => other.to_string(),
+        other if other.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => other.to_string(),
+        _ => return Err(format!("unknown key: {name}")),
     };
-    adb.sh(&format!("input keyevent {code}"))?;
+    adb.sh(&format!("input keyevent {}", shq(&code)))?;
     ctx.emit(&format!("key {name}"), &format!("{{\"key\":{},\"code\":{}}}", jstr(name), jstr(&code)));
     Ok(())
 }
 
 pub fn wait_text(ctx: &Ctx, query: &str, timeout: u64) -> Result<(), String> {
     let adb = ctx.adb()?;
-    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(timeout);
     loop {
         if let Ok((xml, _trunc)) = ui_dump(&adb, Duration::from_secs(20)) {
             let nodes = ui::parse(&xml);
             if let Some(n) = ui::find(&nodes, query) {
                 ctx.emit(
-                    &format!("found {:?} after {}s", n.label(), 0),
+                    &format!("found {:?} after {}s", n.label(), started.elapsed().as_secs()),
                     &format!("{{\"found\":true,\"text\":{}}}", jstr(n.label())),
                 );
                 return Ok(());
@@ -1372,6 +1390,9 @@ pub fn logs(ctx: &Ctx, o: &LogOpts) -> Result<(), String> {
         args.push("--pid".into());
         args.push(pid.clone());
     }
+    if o.follow && o.crash {
+        return Err("logs --crash cannot be combined with --follow; run --follow first, then logs --crash".into());
+    }
     if o.follow {
         let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         let mut child = adb.spawn_stream(&refs)?;
@@ -1488,7 +1509,17 @@ pub fn aapt2() -> Result<PathBuf, String> {
         .map(|e| e.path())
         .filter(|p| p.join("aapt2").is_file())
         .collect();
-    versions.sort();
+    versions.sort_by_key(|p| {
+        p.parent()
+            .and_then(|x| x.file_name())
+            .and_then(|x| x.to_str())
+            .map(|s| {
+                s.split(|c: char| !c.is_ascii_digit())
+                    .filter_map(|n| n.parse::<u64>().ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    });
     versions
         .pop()
         .map(|p| p.join("aapt2"))
@@ -1799,7 +1830,9 @@ pub fn health(ctx: &Ctx) -> Result<(), String> {
         .find_map(|l| l.trim().strip_prefix("temperature:"))
         .and_then(|v| v.trim().parse::<f64>().ok())
         .unwrap_or(0.0);
-    let temp = format!("{:.1}", temp_tenths / 10.0);
+    let temp_c = temp_tenths / 10.0;
+    let temp = format!("{temp_c:.1}");
+    let level_num = level.parse::<u32>().unwrap_or(0);
     let mem = adb.sh_try("cat /proc/meminfo").unwrap_or_default();
     let total = mem
         .lines()
@@ -1811,36 +1844,86 @@ pub fn health(ctx: &Ctx) -> Result<(), String> {
         .find_map(|l| l.strip_prefix("MemAvailable:"))
         .map(|v| v.trim().trim_end_matches(" kB").to_string())
         .unwrap_or_default();
+    let total_kb = total.parse::<u64>().unwrap_or(0);
+    let avail_kb = avail.parse::<u64>().unwrap_or(0);
     let df = adb.sh_try("df -h /data | tail -n 1").unwrap_or_default();
     let uptime = adb.sh_try("cat /proc/uptime").unwrap_or_default();
     let uptime_s = uptime.split_whitespace().next().unwrap_or("0").to_string();
+    let uptime_f = uptime_s.parse::<f64>().unwrap_or(0.0);
     let human = format!(
         "battery: {level}% (status {status}, {temp} C)\nmemory: {avail} kB available of {total} kB\ndata: {df}\nuptime: {uptime_s}s"
     );
     ctx.emit(
         &human,
         &format!(
-            "{{\"battery\":{{\"level\":{},\"status\":{},\"temp_tenths_c\":{}}},\"mem_total_kb\":{},\"mem_available_kb\":{},\"df\":{},\"uptime_s\":{}}}",
-            jstr(&level),
+            "{{\"battery\":{{\"level\":{},\"status\":{},\"temp_c\":{:.1}}},\"mem_total_kb\":{},\"mem_available_kb\":{},\"df\":{},\"uptime_s\":{:.2}}}",
+            level_num,
             jstr(&status),
-            jstr(&temp),
-            jstr(&total),
-            jstr(&avail),
+            temp_c,
+            total_kb,
+            avail_kb,
             jstr(df.trim()),
-            jstr(&uptime_s)
+            uptime_f
         ),
     );
     Ok(())
 }
 
+/// screenrecord's encoder produces zero frames at 1080x2400 under TCG, so
+/// capture at 720 (or 480) px on the short side and keep the aspect ratio.
+fn record_sizes(adb: &Adb) -> Vec<String> {
+    let (w, h) = display_size(adb).unwrap_or((1080, 2400));
+    let (w, h) = (w.max(1), h.max(1));
+    let mut out = Vec::new();
+    for short in [720u32, 480] {
+        let (mut rw, mut rh) = if w <= h {
+            (short, (h as f64 * short as f64 / w as f64).round() as u32)
+        } else {
+            ((w as f64 * short as f64 / h as f64).round() as u32, short)
+        };
+        rw -= rw % 2;
+        rh -= rh % 2;
+        if rw >= 2 && rh >= 2 {
+            out.push(format!("{rw}x{rh}"));
+        }
+    }
+    out
+}
+
 pub fn record(ctx: &Ctx, file: &Path, seconds: u32) -> Result<(), String> {
+    let seconds = seconds.max(1);
     let adb = ctx.adb()?;
     let remote = "/sdcard/statica-rec.mp4";
     log(&format!("recording {seconds}s"));
-    adb.sh(&format!(
-        "screenrecord --time-limit {seconds} --bit-rate 4000000 {remote}"
-    ))?;
-    let bytes = adb.exec_out(&["exec-out", "cat", remote])?;
+    let mut bytes = Vec::new();
+    for size in record_sizes(&adb) {
+        for attempt in 0..2 {
+            let _ = adb.sh(&format!("rm -f {remote}"));
+            match adb.sh(&format!(
+                "screenrecord --size {size} --time-limit {seconds} --bit-rate 4000000 {remote}"
+            )) {
+                Ok(_) => {
+                    if let Ok(data) = adb.exec_out(&["exec-out", "cat", remote]) {
+                        if !data.is_empty() {
+                            bytes = data;
+                        }
+                    }
+                    if !bytes.is_empty() {
+                        break;
+                    }
+                }
+                Err(e) if attempt == 0 => log(&format!("screenrecord {size} retry: {e}")),
+                Err(e) => log(&format!("screenrecord {size} failed: {e}")),
+            }
+        }
+        if !bytes.is_empty() {
+            break;
+        }
+    }
+    if bytes.is_empty() {
+        let _ = adb.sh(&format!("rm -f {remote}"));
+        return Err("screenrecord produced no frames".into());
+    }
     fs::write(file, &bytes).map_err(|e| format!("write {}: {e}", file.display()))?;
     let _ = adb.sh(&format!("rm -f {remote}"));
     ctx.emit(
@@ -2117,11 +2200,14 @@ pub fn net(ctx: &Ctx, args: &[String]) -> Result<(), String> {
             }
             _ if arg.contains(':') => {
                 let (h, p) = arg.rsplit_once(':').unwrap_or(("", ""));
+                let port: u16 = p
+                    .parse()
+                    .map_err(|_| format!("net proxy: port must be numeric in {arg:?}"))?;
                 adb.sh(&format!(
                     "timeout 15 settings put global http_proxy {}; timeout 15 settings put global global_http_proxy_host {}; timeout 15 settings put global global_http_proxy_port {}",
                     shq(arg),
                     shq(h),
-                    p
+                    port
                 ))?;
                 ctx.emit(
                     &format!("proxy set to {arg}"),
@@ -2434,6 +2520,11 @@ fn broadcast_command(args: &[String]) -> Result<String, String> {
         let a = args[i].as_str();
         let next = |n: usize| args.get(i + n).cloned();
         match a {
+            "-a" | "--action" => {
+                let Some(v) = next(1) else { return Err(format!("{a} needs an action")) };
+                action = Some(v);
+                i += 2;
+            }
             "--pkg" => {
                 pkg = next(1);
                 i += 2;
@@ -2693,6 +2784,9 @@ pub fn setup(ctx: &Ctx, fast: bool) -> Result<(), String> {
 }
 
 pub fn bench(ctx: &Ctx, iterations: u32) -> Result<(), String> {
+    if iterations == 0 {
+        return Err("bench needs --iterations greater than zero".into());
+    }
     let adb = ctx.adb()?;
     let mut results: Vec<(String, Vec<f64>)> = Vec::new();
 
@@ -2899,7 +2993,7 @@ fn session_dir() -> PathBuf {
     util::home().join(".statica/sessions")
 }
 
-fn session_socket(name: &str) -> Result<PathBuf, String> {
+fn session_socket(name: &str, serial: &str) -> Result<PathBuf, String> {
     if name.is_empty()
         || !name
             .chars()
@@ -2919,7 +3013,11 @@ fn session_socket(name: &str) -> Result<PathBuf, String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     }
-    Ok(dir.join(format!("{name}.sock")))
+    let serial_key: String = serial
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    Ok(dir.join(format!("{name}-{serial_key}.sock")))
 }
 
 fn read_u32(r: &mut impl Read) -> std::io::Result<u32> {
@@ -2952,7 +3050,7 @@ fn pump<R: Read + Send + 'static>(mut reader: R, tx: mpsc::Sender<Vec<u8>>) {
 
 fn session_connect(name: &str, serial: &str) -> Result<std::os::unix::net::UnixStream, String> {
     use std::os::unix::net::UnixStream;
-    let sock = session_socket(name)?;
+    let sock = session_socket(name, serial)?;
     if let Ok(stream) = UnixStream::connect(&sock) {
         return Ok(stream);
     }
@@ -2982,9 +3080,9 @@ fn session_connect(name: &str, serial: &str) -> Result<std::os::unix::net::UnixS
     ))
 }
 
-fn session_stop(name: &str) -> Result<(), String> {
+fn session_stop(name: &str, serial: &str) -> Result<(), String> {
     use std::os::unix::net::UnixStream;
-    let sock = session_socket(name)?;
+    let sock = session_socket(name, serial)?;
     if let Ok(mut stream) = UnixStream::connect(&sock) {
         let _ = write_u32(&mut stream, 0);
     }
@@ -3059,7 +3157,7 @@ fn session_run(
 
 pub fn session_daemon(name: &str, serial: &str) -> Result<(), String> {
     use std::os::unix::net::{UnixListener, UnixStream};
-    let sock = session_socket(name)?;
+    let sock = session_socket(name, serial)?;
     if sock.exists() {
         if UnixStream::connect(&sock).is_ok() {
             return Ok(());
@@ -3200,7 +3298,7 @@ pub fn shell(
 ) -> Result<(), String> {
     if let Some(name) = session {
         if stop_session {
-            return session_stop(name);
+            return session_stop(name, &ctx.serial);
         }
         if interactive {
             return Err("--session runs persistent commands; use `shell -t` for an attached PTY".into());
@@ -3432,7 +3530,7 @@ pub fn accessibility(ctx: &Ctx, service: Option<&str>, off: bool) -> Result<(), 
 pub fn whitelist(ctx: &Ctx, pkg: &str, off: bool) -> Result<(), String> {
     let adb = ctx.adb()?;
     let sign = if off { "-" } else { "+" };
-    adb.sh(&format!("dumpsys deviceidle whitelist {sign}{pkg}"))?;
+    adb.sh(&format!("dumpsys deviceidle whitelist {}", shq(&format!("{sign}{pkg}"))))?;
     ctx.emit(
         &format!("{} battery whitelist for {pkg}", if off { "removed" } else { "added" }),
         &format!("{{\"package\":{},\"whitelisted\":{}}}", jstr(pkg), !off),
@@ -3448,6 +3546,11 @@ pub fn forward(ctx: &Ctx, local: &str, remote: &str) -> Result<(), String> {
         ctx.emit(&out, &format!("{{\"forwards\":{}}}", jstr(&out)));
         return Ok(());
     }
+    if local == "--remove" || local == "remove" {
+        adb.forward_remove(remote)?;
+        ctx.emit(&format!("removed forward {remote}"), &format!("{{\"removed\":{}}}", jstr(remote)));
+        return Ok(());
+    }
     adb.forward(local, remote)?;
     ctx.emit(
         &format!("forward {local} -> {remote}"),
@@ -3461,6 +3564,11 @@ pub fn reverse(ctx: &Ctx, remote: &str, local: &str) -> Result<(), String> {
     if remote == "--list" || remote == "list" {
         let out = adb.out(&["reverse", "--list"])?;
         ctx.emit(&out, &format!("{{\"reverses\":{}}}", jstr(&out)));
+        return Ok(());
+    }
+    if remote == "--remove" || remote == "remove" {
+        adb.reverse_remove(local)?;
+        ctx.emit(&format!("removed reverse {local}"), &format!("{{\"removed\":{}}}", jstr(local)));
         return Ok(());
     }
     adb.reverse(remote, local)?;
@@ -3623,8 +3731,11 @@ pub fn call(ctx: &Ctx, args: &[String]) -> Result<(), String> {
     let adb = ctx.adb()?;
     match args.first().map(|s| s.as_str()) {
         Some("end") | Some("cancel") => {
-            let number = args.get(1).map(|s| s.as_str()).unwrap_or("");
-            adb.out(&["emu", "gsm", "cancel", number])?;
+            let mut cmd = vec!["emu", "gsm", "cancel"];
+            if let Some(number) = args.get(1).filter(|n| !n.is_empty()) {
+                cmd.push(number.as_str());
+            }
+            adb.out(&cmd)?;
             ctx.emit("call ended", "{\"call\":\"ended\"}");
         }
         Some(number) => {
@@ -3660,6 +3771,9 @@ pub fn battery(ctx: &Ctx, args: &[String]) -> Result<(), String> {
         }
         Some(level) => {
             let level: u32 = level.parse().map_err(|_| "battery level must be 0-100")?;
+            if level > 100 {
+                return Err("battery level must be 0-100".into());
+            }
             let status = match args.get(1).map(|s| s.as_str()) {
                 Some("charging") => 2,
                 Some("discharging") => 3,
@@ -4342,15 +4456,40 @@ pub fn snapshot(ctx: &Ctx, action: &str, name: &str) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------- native profilers
+fn pkg_and_seconds(args: &[String], default: u64, what: &str) -> Result<(String, u64), String> {
+    let mut pkg = None;
+    let mut seconds = default;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seconds" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{what}: --seconds needs a value"))?;
+                seconds = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("{what}: invalid --seconds {value:?}"))?;
+                i += 2;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("{what}: unknown option {other}"));
+            }
+            other => {
+                if pkg.is_some() {
+                    return Err(format!("{what}: unexpected argument {other}"));
+                }
+                pkg = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let pkg = pkg.ok_or_else(|| format!("{what} needs a package"))?;
+    Ok((pkg, seconds))
+}
+
 pub fn simpleperf(ctx: &Ctx, args: &[String]) -> Result<(), String> {
     let adb = ctx.adb()?;
-    let pkg = args.first().ok_or("simpleperf needs a package")?;
-    let seconds = args
-        .iter()
-        .position(|a| a == "--seconds")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(10);
+    let (pkg, seconds) = pkg_and_seconds(args, 10, "simpleperf")?;
     let system_bin = adb.sh_try("command -v simpleperf").unwrap_or_default();
     let bin = if !system_bin.trim().is_empty() {
         "simpleperf".to_string()
@@ -4364,7 +4503,7 @@ pub fn simpleperf(ctx: &Ctx, args: &[String]) -> Result<(), String> {
         return Err("simpleperf not found (system image lacks it and /data/local/tmp/simpleperf is missing); push the NDK binary and chmod +x it".into());
     };
     let pid = adb
-        .pid_of(pkg)
+        .pid_of(&pkg)
         .ok_or_else(|| format!("{pkg} is not running; launch it first"))?;
     let run = || -> Result<String, String> {
         let o = adb.output(&[
@@ -4385,20 +4524,14 @@ pub fn simpleperf(ctx: &Ctx, args: &[String]) -> Result<(), String> {
     }
     ctx.emit(
         &out,
-        &format!("{{\"package\":{},\"pid\":{},\"seconds\":{},\"report\":{}}}", jstr(pkg), jstr(&pid), seconds, jstr(&out)),
+        &format!("{{\"package\":{},\"pid\":{},\"seconds\":{},\"report\":{}}}", jstr(&pkg), jstr(&pid), seconds, jstr(&out)),
     );
     Ok(())
 }
 
 pub fn strace(ctx: &Ctx, args: &[String]) -> Result<(), String> {
     let adb = ctx.adb()?;
-    let pkg = args.first().ok_or("strace needs a package")?;
-    let seconds = args
-        .iter()
-        .position(|a| a == "--seconds")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(5);
+    let (pkg, seconds) = pkg_and_seconds(args, 5, "strace")?;
     if !adb
         .sh("command -v strace >/dev/null && echo yes")
         .unwrap_or_default()
@@ -4407,7 +4540,7 @@ pub fn strace(ctx: &Ctx, args: &[String]) -> Result<(), String> {
         return Err("strace is not installed on the guest; push a static strace binary first".into());
     }
     let pid = adb
-        .pid_of(pkg)
+        .pid_of(&pkg)
         .ok_or_else(|| format!("{pkg} is not running; launch it first"))?;
     let run = || -> Result<String, String> {
         let o = adb.output(&["shell", &format!("timeout {seconds} strace -f -tt -T -p {pid} 2>&1")])?;
@@ -4425,7 +4558,7 @@ pub fn strace(ctx: &Ctx, args: &[String]) -> Result<(), String> {
     }
     ctx.emit(
         &out,
-        &format!("{{\"package\":{},\"pid\":{},\"seconds\":{},\"strace\":{}}}", jstr(pkg), jstr(&pid), seconds, jstr(&out)),
+        &format!("{{\"package\":{},\"pid\":{},\"seconds\":{},\"strace\":{}}}", jstr(&pkg), jstr(&pid), seconds, jstr(&out)),
     );
     Ok(())
 }
@@ -4436,7 +4569,11 @@ pub fn trace(ctx: &Ctx, seconds: u64, categories: &[String]) -> Result<(), Strin
     let cats = if categories.is_empty() {
         "gfx view wm am".to_string()
     } else {
-        categories.join(" ")
+        categories
+            .iter()
+            .map(|c| shq(c))
+            .collect::<Vec<_>>()
+            .join(" ")
     };
     adb.sh(&format!("atrace --async_start {cats}"))?;
     std::thread::sleep(Duration::from_secs(seconds.max(1)));
@@ -4989,6 +5126,14 @@ mod tests {
             cmd,
             "am broadcast -a 'com.example.REFRESH' -p 'com.example' --ez 'state' 'true' --es 'label' 'hello world'"
         );
+    }
+
+    #[test]
+    fn broadcast_accepts_explicit_action_flag() {
+        let cmd = broadcast_command(&["-a".into(), "com.example.PING".into()]).unwrap();
+        assert_eq!(cmd, "am broadcast -a 'com.example.PING'");
+        let cmd = broadcast_command(&["--action".into(), "com.example.PONG".into()]).unwrap();
+        assert_eq!(cmd, "am broadcast -a 'com.example.PONG'");
     }
 
     #[test]

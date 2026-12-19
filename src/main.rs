@@ -108,7 +108,7 @@ OBSERVE
   frames <package> | display | media [package] | ls <remote>
 
 INPUT
-  tap X Y | tap-text TEXT | swipe X1 Y1 X2 Y2 [ms] | text STR | key CODE
+  tap X Y | tap-text TEXT [--timeout S] | swipe X1 Y1 X2 Y2 [ms] | text STR | key CODE
   wait-text TEXT [--timeout S]
   gesture long-press X Y [ms] | double-tap X Y | drag X1 Y1 X2 Y2 [ms]
           scroll up|down|left|right [px] | pinch in|out [cx cy] [spread] [ms]
@@ -123,7 +123,8 @@ TERMINAL
   run-bin FILE [args...] [--timeout S]   push+chmod+execute; checks ELF ABI, --json captures output
   instrument COMPONENT [--es K V]...     am instrument -w (JUnit/Espresso)
   caps | profile <package>               GLES/Vulkan/ABI/display | meminfo+gfxinfo
-  forward LOCAL REMOTE | reverse REMOTE LOCAL   adb port forwarding
+  forward LOCAL REMOTE | --list | --remove LOCAL   adb port forwarding
+  reverse REMOTE LOCAL | --list | --remove REMOTE  guest-to-host forwarding
 
 GAME
   game res high|low|native [WxH DENSITY]   low keeps the native aspect ratio
@@ -440,12 +441,15 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             cmd::tap(ctx, x, y)
         }
         "tap-text" => {
+            let timeout = take_value(&mut args, "--timeout")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60);
             let p = positional(&args);
             let q = p.join(" ");
             if q.is_empty() {
                 return Err("tap-text needs text to look for".into());
             }
-            cmd::tap_text(ctx, &q)
+            cmd::tap_text(ctx, &q, timeout)
         }
         "swipe" => {
             let p = positional(&args);
@@ -540,10 +544,10 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
                 .unwrap_or(5);
             let launch_timeout = take_value(&mut args, "--launch-timeout")
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(60);
+                .unwrap_or(120);
             let ui_timeout = take_value(&mut args, "--ui-timeout")
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(15);
+                .unwrap_or(60);
             let actions = take_values(&mut args, "--action");
             cmd::smoke(
                 ctx,
@@ -672,20 +676,28 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             cmd::whitelist(ctx, pkg, off)
         }
         "forward" => {
-            if args.iter().any(|a| a == "--list") {
+            if args.iter().any(|a| a == "--list" || a == "list") {
                 return cmd::forward(ctx, "--list", "");
             }
             let p = positional(&args);
+            if args.iter().any(|a| a == "--remove" || a == "remove") {
+                let local = p.first().ok_or("forward --remove needs LOCAL")?;
+                return cmd::forward(ctx, "--remove", local);
+            }
             if p.len() < 2 {
                 return Err("forward needs LOCAL REMOTE (e.g. tcp:8080 tcp:8080)".into());
             }
             cmd::forward(ctx, &p[0], &p[1])
         }
         "reverse" => {
-            if args.iter().any(|a| a == "--list") {
+            if args.iter().any(|a| a == "--list" || a == "list") {
                 return cmd::reverse(ctx, "--list", "");
             }
             let p = positional(&args);
+            if args.iter().any(|a| a == "--remove" || a == "remove") {
+                let remote = p.first().ok_or("reverse --remove needs REMOTE")?;
+                return cmd::reverse(ctx, "--remove", remote);
+            }
             if p.len() < 2 {
                 return Err("reverse needs REMOTE LOCAL (e.g. tcp:8080 tcp:8080)".into());
             }
