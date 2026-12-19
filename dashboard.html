@@ -71,7 +71,7 @@ async function render() {
     const u = usageFor(usage, d.avd);
     let extra = "";
     if (st === "booting") extra = `<span class="pill" style="color:var(--amber)">cold boot in progress · first render ~5-8m under TCG</span>`;
-    if (st === "stopped" && d.wipe_pending) extra = `<span class="pill" style="color:var(--amber)">will wipe data on next boot</span>`;
+    if (st === "stopped" && (d.wipe || d.wipe_pending)) extra = `<span class="pill" style="color:var(--amber)">will wipe data on next boot</span>`;
     const card = document.createElement("div");
     card.className = `card ${st === "running" ? "running" : ""}`;
     card.id = `card-${d.id}`;
