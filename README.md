@@ -54,7 +54,8 @@ accepts `--json`.
 
 ## Requirements
 
-- Linux x86_64 (tested on Debian 13 in a container)
+- Linux x86_64 or arm64 (tested on Debian 13 x86_64 in a container); macOS x86_64/arm64 via HVF
+- The guest ABI follows the host: x86_64 hosts boot x86_64 images, arm64 hosts boot arm64-v8a
 - 4 vCPUs and 8 GB RAM recommended; ~10 GB free disk for SDK + images
 - `java` 17+ (bootstrap installs OpenJDK 21 via apt when missing)
 - No `/dev/kvm` required — the emulator runs under QEMU TCG
@@ -220,13 +221,20 @@ The static marketing site (`web/site/`) is published to
   `~/.statica/redroid/<name>/data` across `down`/`up`, and accepts `--name`, `--gpu host|guest`,
   `--width`, `--height`, `--dpi`, `--fps`. A host without binderfs (this container) cannot run
   Redroid; use `statica connect` to a phone.
-- **ARM64 compatibility layer.** On x86_64, `statica up --abi arm64-v8a` does not fail: it
+- **Native ARM64 guests.** The ABI follows the host. On an arm64 host (Apple Silicon, arm64
+  Linux) `statica up` defaults to `--abi arm64-v8a` and boots the real
+  `system-images;android-35;<image>;arm64-v8a` image natively. `--abi x86_64` there is rejected
+  with a clear error instead of leaving a dead emulator, and `doctor` reports `default abi` plus
+  the acceleration backend (`kvm`, `hvf`, or `tcg`).
+- **ARM64 compatibility layer on x86_64.** The SDK's x86_64 emulator cannot boot an arm64 guest
+  (Google does not ship the aarch64 QEMU for it). `statica up --abi arm64-v8a` on x86_64 therefore
   boots the `google_apis_playstore` x86_64 image, whose `libndk_translation.so` exposes
   `abilist x86_64,arm64-v8a`. `statica install --abi arm64-v8a` installs and runs real AArch64
   JNI libraries; `status` reports `arm64=translated` and `doctor` shows the layer. Install the
   image once with `sdkmanager "system-images;android-35;google_apis_playstore;x86_64"` (or
-  `STATICA_ARM64=1 scripts/bootstrap.sh`). Translation is correct but slow under TCG; use a
-  physical arm64 phone (`statica connect`) for interactive 3D games.
+  `STATICA_ARM64=1 scripts/bootstrap.sh`). For a real arm64 guest on an x86_64 host, run
+  `statica redroid up --image redroid/redroid:14.0.0_arm64` (needs Docker, binderfs and qemu
+  binfmt) or attach a phone with `statica connect`; translation is correct but slow under TCG.
 - No automated Play Store login. Boot `--image google_apis_playstore` for Play services and the
   Store, then sign in manually; `statica gms` reports what is installed and `statica play [PKG]`
   opens the Store.

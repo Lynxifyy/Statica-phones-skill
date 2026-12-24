@@ -30,6 +30,33 @@ pub const IMAGE_PRESETS: &[&str] = &[
 pub const CAMERA_MODES: &[&str] = &["none", "emulated", "webcam0", "virtualscene"];
 pub const ABIS: &[&str] = &["x86_64", "x86", "arm64-v8a", "armeabi-v7a"];
 
+/// CPU family the host emulator can execute. The SDK ships one emulator build
+/// per host arch; a linux-x86_64 emulator cannot boot an arm64 guest, and an
+/// arm64 emulator cannot boot an x86_64 guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostAbi {
+    X86,
+    Arm64,
+    Unknown,
+}
+
+pub fn host_abi() -> HostAbi {
+    match crate::adb::host_arch() {
+        "x86" | "x86_64" => HostAbi::X86,
+        "aarch64" | "arm64" => HostAbi::Arm64,
+        _ => HostAbi::Unknown,
+    }
+}
+
+/// Default ABI for this host: arm64 hosts boot arm64-v8a natively, x86 hosts
+/// boot x86_64 (arm64 requests go through the native bridge).
+pub fn default_abi() -> &'static str {
+    match host_abi() {
+        HostAbi::Arm64 => "arm64-v8a",
+        _ => DEFAULT_ABI,
+    }
+}
+
 pub const GPU_MODES: &[&str] = &[
     "swiftshader_indirect",
     "angle_indirect",
@@ -60,7 +87,7 @@ pub struct Guest {
 
 impl Guest {
     pub fn new(api: Option<u32>, image: Option<String>, abi: Option<String>, port: Option<u16>) -> Self {
-        let abi = abi.unwrap_or_else(|| DEFAULT_ABI.to_string());
+        let abi = abi.unwrap_or_else(|| default_abi().to_string());
         Self {
             api: api.unwrap_or(DEFAULT_API),
             image: image.unwrap_or_else(|| DEFAULT_IMAGE.to_string()),
@@ -305,40 +332,80 @@ pub fn arm_translation_image(api: u32) -> Option<&'static str> {
         .find(|image| image_has_arm_translation(api, image))
 }
 
-/// On an x86_64 host an arm64-v8a guest cannot be run natively by the SDK
-/// emulator. Swap the request to the x86_64 image with Android's ARM native
-/// bridge: the guest then exposes `abilist=x86_64,arm64-v8a` and installs/runs
-/// arm64 APKs through libndk_translation, without a physical phone.
-pub fn enable_arm_translation(g: &mut Guest) -> Result<(), String> {
-    if !g.requested_abi.starts_with("arm") || !crate::adb::host_is_x86() {
-        return Ok(());
+/// What to do with the requested ABI on this host.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AbiPlan {
+    /// Boot the requested ABI natively.
+    Native,
+    /// x86_64 host: boot the x86_64 image and rely on the ARM native bridge.
+    TranslateX86,
+}
+
+/// Decide how (or whether) an ABI can run on a given host. Pure so every
+/// host/ABI pair is testable without the matching hardware.
+pub fn plan_abi(host: HostAbi, requested: &str) -> Result<AbiPlan, String> {
+    match (host, requested) {
+        (HostAbi::X86, "x86_64" | "x86") => Ok(AbiPlan::Native),
+        (HostAbi::X86, "arm64-v8a") => Ok(AbiPlan::TranslateX86),
+        (HostAbi::X86, "armeabi-v7a") => Err(
+            "armeabi-v7a images are not published for modern API levels; use arm64-v8a \
+             (on x86_64 it runs through libndk_translation)"
+                .to_string(),
+        ),
+        (HostAbi::Arm64, "arm64-v8a") => Ok(AbiPlan::Native),
+        (HostAbi::Arm64, "armeabi-v7a") => Err(
+            "armeabi-v7a images are not published for modern API levels; use arm64-v8a".to_string(),
+        ),
+        (HostAbi::Arm64, abi @ ("x86" | "x86_64")) => Err(format!(
+            "{abi} system images cannot run on an arm64 host; use --abi arm64-v8a"
+        )),
+        (HostAbi::Unknown, abi) => Err(format!(
+            "no Android system images are available for {} hosts (requested {abi})",
+            crate::adb::host_arch()
+        )),
+        (_, abi) => Err(format!(
+            "unsupported ABI {abi:?}; choose one of {}",
+            ABIS.join(", ")
+        )),
     }
-    if g.requested_abi != "arm64-v8a" {
-        return Err(format!(
-            "{} cannot be translated on an x86_64 host; the native bridge covers arm64-v8a. \
-             Use --abi arm64-v8a or a physical/Redroid arm device.",
-            g.requested_abi
-        ));
+}
+
+/// Apply the host's ABI plan to a guest. On x86_64 an arm64-v8a request is
+/// served by the x86_64 Play image's libndk_translation bridge; on arm64 the
+/// requested arm64 image boots natively. Anything else is a real error.
+pub fn apply_abi_plan(g: &mut Guest) -> Result<(), String> {
+    apply_abi_plan_for(host_abi(), g)
+}
+
+fn apply_abi_plan_for(host: HostAbi, g: &mut Guest) -> Result<(), String> {
+    match plan_abi(host, &g.requested_abi)? {
+        AbiPlan::Native => {
+            g.abi = g.requested_abi.clone();
+            g.translation = false;
+            Ok(())
+        }
+        AbiPlan::TranslateX86 => {
+            let image = if image_has_arm_translation(g.api, &g.image) {
+                g.image.clone()
+            } else if let Some(image) = arm_translation_image(g.api) {
+                image.to_string()
+            } else {
+                // ensure_avd installs the missing image through sdkmanager.
+                "google_apis_playstore".to_string()
+            };
+            if image != g.image {
+                util::log(&format!(
+                    "arm64-v8a on x86_64: using {image} x86_64 + libndk_translation (compatibility layer)"
+                ));
+            } else {
+                util::log("arm64-v8a on x86_64: using the image's libndk_translation native bridge");
+            }
+            g.image = image;
+            g.abi = "x86_64".to_string();
+            g.translation = true;
+            Ok(())
+        }
     }
-    let image = if image_has_arm_translation(g.api, &g.image) {
-        g.image.clone()
-    } else if let Some(image) = arm_translation_image(g.api) {
-        image.to_string()
-    } else {
-        // ensure_avd installs the missing image through sdkmanager.
-        "google_apis_playstore".to_string()
-    };
-    if image != g.image {
-        util::log(&format!(
-            "arm64-v8a on x86_64: using {image} x86_64 + libndk_translation (compatibility layer)"
-        ));
-    } else {
-        util::log("arm64-v8a on x86_64: using the image's libndk_translation native bridge");
-    }
-    g.image = image;
-    g.abi = "x86_64".to_string();
-    g.translation = true;
-    Ok(())
 }
 
 pub fn pid_file(port: u16) -> PathBuf {
@@ -364,7 +431,7 @@ pub fn running_pid(port: u16) -> Option<u32> {
 /// exists but is not usable (common in restricted containers) must fall back
 /// to TCG rather than making the emulator exit immediately with `-accel on`.
 /// Override with `STATICA_ACCEL=on|off|auto`.
-fn kvm_usable() -> bool {
+pub fn kvm_usable() -> bool {
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -376,7 +443,8 @@ fn accel() -> &'static str {
     match std::env::var("STATICA_ACCEL").ok().as_deref() {
         Some("on") => "on",
         Some("off") => "off",
-        _ if kvm_usable() => "on",
+        // macOS uses Hypervisor.framework instead of /dev/kvm.
+        _ if cfg!(target_os = "macos") || kvm_usable() => "on",
         _ => "off",
     }
 }
@@ -591,30 +659,65 @@ mod tests {
     #[test]
     fn defaults_are_valid_options() {
         assert!(ABIS.contains(&DEFAULT_ABI));
+        assert!(ABIS.contains(&default_abi()));
         assert!(GPU_MODES.contains(&DEFAULT_GPU));
         assert!(CAMERA_MODES.contains(&"none"));
         assert!(IMAGE_PRESETS.contains(&DEFAULT_IMAGE));
     }
 
     #[test]
-    fn arm64_request_uses_x86_translation_image() {
-        if !cfg!(target_arch = "x86_64")
-            || !image_has_arm_translation(DEFAULT_API, "google_apis_playstore")
-        {
-            return;
-        }
+    fn abi_plan_is_host_aware() {
+        assert_eq!(plan_abi(HostAbi::X86, "x86_64").unwrap(), AbiPlan::Native);
+        assert_eq!(
+            plan_abi(HostAbi::X86, "arm64-v8a").unwrap(),
+            AbiPlan::TranslateX86
+        );
+        assert_eq!(
+            plan_abi(HostAbi::Arm64, "arm64-v8a").unwrap(),
+            AbiPlan::Native
+        );
+        assert!(plan_abi(HostAbi::Arm64, "x86_64").is_err());
+        assert!(plan_abi(HostAbi::X86, "armeabi-v7a").is_err());
+        assert!(plan_abi(HostAbi::Arm64, "armeabi-v7a").is_err());
+        assert!(plan_abi(HostAbi::Unknown, "arm64-v8a").is_err());
+    }
+
+    #[test]
+    fn arm64_host_boots_the_arm64_image() {
+        let mut g = Guest::new(
+            Some(DEFAULT_API),
+            Some("google_apis".into()),
+            Some("arm64-v8a".into()),
+            None,
+        );
+        apply_abi_plan_for(HostAbi::Arm64, &mut g).unwrap();
+        assert_eq!(g.abi, "arm64-v8a");
+        assert_eq!(g.image, "google_apis");
+        assert!(!g.translation);
+        assert!(g.name().contains("arm64-v8a"));
+    }
+
+    #[test]
+    fn x86_host_translates_arm64_to_the_bridge_image() {
         let mut g = Guest::new(
             Some(DEFAULT_API),
             Some("default".into()),
             Some("arm64-v8a".into()),
             None,
         );
-        enable_arm_translation(&mut g).unwrap();
+        apply_abi_plan_for(HostAbi::X86, &mut g).unwrap();
         assert_eq!(g.abi, "x86_64");
-        assert_eq!(g.image, "google_apis_playstore");
         assert_eq!(g.requested_abi, "arm64-v8a");
         assert!(g.translation);
-        assert!(g.name().contains("google_apis_playstore-x86_64"));
+        assert!(IMAGE_PRESETS.contains(&g.image.as_str()));
+        assert!(g.name().contains("x86_64"));
+    }
+
+    #[test]
+    fn x86_request_on_arm_host_fails_instead_of_booting_a_dead_guest() {
+        let mut g = Guest::new(Some(DEFAULT_API), None, Some("x86_64".into()), None);
+        let err = apply_abi_plan_for(HostAbi::Arm64, &mut g).unwrap_err();
+        assert!(err.contains("arm64-v8a"), "{err}");
     }
 
     #[test]

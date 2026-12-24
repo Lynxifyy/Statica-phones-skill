@@ -174,11 +174,14 @@ The guest is defined by three coordinates passed to `up`:
   - `google_atd` / `google_apis` — includes Play services; needed for FCM, Maps, or Google sign-in.
     Allocate at least 3 GB.
 - **Guest ABI** (`--abi x86_64` or `arm64-v8a`): must match the APK's native libraries.
-  On an x86_64 host, `up --abi arm64-v8a` automatically boots the
-  `google_apis_playstore` x86_64 image with `libndk_translation.so`; the guest advertises
-  `abilist x86_64,arm64-v8a`, and `install --abi arm64-v8a` runs real AArch64 JNI code.
-  `status` reports `arm64=translated`; `doctor` shows the layer. Native arm64 is still faster,
-  so use `statica connect phone.local:5555` for production/game testing.
+  The default follows the host: arm64 hosts (Apple Silicon, arm64 Linux) boot
+  `system-images;android-35;<image>;arm64-v8a` natively, while x86_64 hosts boot x86_64.
+  On x86_64, `up --abi arm64-v8a` automatically boots the `google_apis_playstore` x86_64 image
+  with `libndk_translation.so`; the guest advertises `abilist x86_64,arm64-v8a`, and
+  `install --abi arm64-v8a` runs real AArch64 JNI code. `status` reports `arm64=translated`;
+  `doctor` shows the layer and the host's default ABI. The SDK's x86_64 emulator cannot run a
+  native arm64 guest, so use an arm64 host, `statica redroid` with an arm64 image, or
+  `statica connect` for one.
 
 For a second device at the same time, pass `--port 5556` and use `--port 5556` on every command.
 
@@ -222,12 +225,13 @@ claim of one as false for this environment. `statica bench` reproduces these num
   `statica dismiss` does the same on demand.
 - **Disk.** One image plus userdata is roughly 2–4 GB. Check `df -h` before adding API levels;
   remove stale AVDs with `avdmanager delete avd -n <name>`.
-- **Play image is heavy but is the ARM64 compatibility layer.** `up --abi arm64-v8a` selects
-  `google_apis_playstore` x86_64 automatically; it exposes `abilist x86_64,arm64-v8a` and
+- **Play image is heavy but is the ARM64 compatibility layer on x86_64.** `up --abi arm64-v8a`
+  selects `google_apis_playstore` x86_64 automatically; it exposes `abilist x86_64,arm64-v8a` and
   `libndk_translation.so`. `gms` reports Play services and `play` opens the Store, but sign-in is
   manual. Real arm64 JNI code runs translated (slow under TCG; KVM/real hardware for games).
   The image boots in ~15 min here and can ANR under TCG; use `default` for ordinary app tests.
   If the image is missing: `sdkmanager "system-images;android-35;google_apis_playstore;x86_64"`.
+  On an arm64 host the default image is already arm64-v8a and no bridge is involved.
 - **No real telephony/SMS/camera/NFC.** Emulated GPS and network shaping are available (`geo`,
   `net`); `camera` shows host webcams and guest IDs; use `--camera-back virtualscene` or `webcam0`.
 - **Bluetooth is off by default** because the emulated BT stack SIGABRTs under TCG; `--bluetooth`

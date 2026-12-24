@@ -24,7 +24,10 @@ STATE=${STATICA_STATE:-$HOME/.statica/run}
 
 API=35
 IMAGE=default
-ABI=x86_64
+case "$(uname -m)" in
+  aarch64|arm64) ABI=arm64-v8a ;;
+  *) ABI=x86_64 ;;
+esac
 TRANSLATION=0
 PORT=5554
 MEMORY=2048
@@ -84,15 +87,27 @@ parse_up_args() {
       *) die "unknown up option: $1" ;;
     esac
   done
-  if [ "$ABI" != "x86_64" ] && [ "$ABI" != "x86" ] && [[ "$(uname -m)" == x86_64 || "$(uname -m)" == amd64 ]]; then
-    # The bundled QEMU2 cannot run an arm guest on an x86_64 host. Use the
-    # x86_64 Play image's libndk_translation native bridge instead.
-    [ "$ABI" = "arm64-v8a" ] || die "$ABI cannot be translated on $(uname -m); use --abi arm64-v8a or a physical/Redroid arm device"
-    log "$ABI on $(uname -m): using google_apis_playstore x86_64 + libndk_translation (compatibility layer)"
-    ABI=x86_64
-    IMAGE=google_apis_playstore
-    TRANSLATION=1
-  fi
+  case "$(uname -m)" in
+    x86_64|amd64)
+      if [ "$ABI" != "x86_64" ] && [ "$ABI" != "x86" ]; then
+        # The bundled QEMU2 on an x86_64 host cannot run an arm guest. Use the
+        # x86_64 Play image's libndk_translation native bridge instead.
+        [ "$ABI" = "arm64-v8a" ] || die "$ABI cannot be translated on $(uname -m); use --abi arm64-v8a or a physical/Redroid arm device"
+        log "$ABI on $(uname -m): using google_apis_playstore x86_64 + libndk_translation (compatibility layer)"
+        ABI=x86_64
+        IMAGE=google_apis_playstore
+        TRANSLATION=1
+      fi
+      ;;
+    aarch64|arm64)
+      case "$ABI" in
+        arm64-v8a) ;;
+        x86|x86_64) die "$ABI system images cannot run on $(uname -m); use --abi arm64-v8a" ;;
+        *) die "$ABI images are not published for modern API levels; use --abi arm64-v8a" ;;
+      esac
+      ;;
+    *) die "no Android system images for host $(uname -m)" ;;
+  esac
 }
 
 ensure_avd() {

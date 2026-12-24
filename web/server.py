@@ -22,6 +22,7 @@ import hmac
 import io
 import json
 import os
+import platform
 import re
 import shlex
 import struct
@@ -75,6 +76,12 @@ MAX_UPLOAD = int(os.environ.get("STATICA_MAX_UPLOAD", str(2 * 1024 ** 3)))
 MAX_BUNDLE_UNCOMPRESSED = int(
     os.environ.get("STATICA_MAX_BUNDLE", str(8 * 1024 ** 3))
 )
+HOST_ABI = (
+    "arm64-v8a"
+    if platform.machine().lower() in ("aarch64", "arm64")
+    else "x86_64"
+)
+SYSTEM_IMAGE = f"system-images;android-35;default;{HOST_ABI}"
 TCG_ENV = dict(os.environ)
 
 
@@ -85,6 +92,13 @@ def _kvm_usable() -> bool:
         return True
     except OSError:
         return False
+
+
+def _accel() -> str:
+    """Acceleration backend the host emulator can use."""
+    if platform.system() == "Darwin":
+        return "on"  # Hypervisor.framework
+    return "on" if _kvm_usable() else "off"
 
 
 def token_ok(supplied: Optional[str]) -> bool:
@@ -215,12 +229,12 @@ def create_device(did: str, typ: str, memory: Optional[int] = None, cores: Optio
     avd = p["avd"]
     with _lock:
         rc, out = sh([str(AVDMANAGER), "create", "avd", "-n", avd, "-k",
-                      "system-images;android-35;default;x86_64", "-d", p["profile"]],
+                      SYSTEM_IMAGE, "-d", p["profile"]],
                      timeout=180, env=TCG_ENV)
     if rc != 0 and "already exists" not in out:
         sh([str(AVDMANAGER), "delete", "avd", "-n", avd], env=TCG_ENV)
         rc, out = sh([str(AVDMANAGER), "create", "avd", "-n", avd, "-k",
-                      "system-images;android-35;default;x86_64", "-d", p["profile"]],
+                      SYSTEM_IMAGE, "-d", p["profile"]],
                      timeout=180, env=TCG_ENV)
     if rc != 0:
         raise ValueError(f"avdmanager create failed: {out.strip()[:300]}")
@@ -289,7 +303,7 @@ def activate(did: str) -> dict:
         return dev
     STATE.mkdir(parents=True, exist_ok=True)
     out = STATE / f"emulator-{dev['port']}.log"
-    accel = "on" if _kvm_usable() else "off"
+    accel = _accel()
     cmd = [str(EMULATOR), "-avd", dev["avd"], "-no-window", "-gpu", "swiftshader_indirect",
            "-no-boot-anim", "-no-audio", "-accel", accel, "-port", str(dev["port"]),
            "-no-snapshot-save", "-memory", str(dev["memory"]), "-cores", str(dev["cores"]),

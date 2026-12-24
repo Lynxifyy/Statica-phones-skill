@@ -49,6 +49,15 @@ class KvmTests(unittest.TestCase):
         self.assertIsInstance(server._kvm_usable(), bool)
 
 
+class HostAbiTests(unittest.TestCase):
+    def test_system_image_matches_the_host_abi(self):
+        self.assertIn(server.HOST_ABI, ("x86_64", "arm64-v8a"))
+        self.assertTrue(server.SYSTEM_IMAGE.endswith(";" + server.HOST_ABI))
+
+    def test_accel_is_a_valid_emulator_flag(self):
+        self.assertIn(server._accel(), ("on", "off"))
+
+
 class InstallBundleTests(unittest.TestCase):
     """A .xapk with an .obb installs the APKs and pushes the obb."""
 

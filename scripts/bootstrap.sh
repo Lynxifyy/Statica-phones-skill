@@ -4,14 +4,19 @@
 # Usage: bootstrap.sh [extra sdkmanager packages...]
 # Env:   ANDROID_HOME (default: $HOME/.statica/sdk), CMDLINE_TOOLS_VERSION,
 #        STATICA_CMDLINE_SHA256 (pin the tools zip checksum),
-#        STATICA_ARM64=1 (also install the x86_64 Play image used by the arm64 layer)
+#        STATICA_ABI (default: host arch), STATICA_ARM64=1 (on x86_64 also
+#        install the Play image used by the arm64 native bridge)
 set -euo pipefail
 
 SDK=${ANDROID_HOME:-${STATICA_SDK:-$HOME/.statica/sdk}}
 CMDLINE_TOOLS_VERSION=${CMDLINE_TOOLS_VERSION:-13114758}
 API=${STATICA_API:-35}
 IMAGE=${STATICA_IMAGE:-default}
-ABI=${STATICA_ABI:-x86_64}
+case "$(uname -m)" in
+  aarch64|arm64) HOST_ABI=arm64-v8a ;;
+  *) HOST_ABI=x86_64 ;;
+esac
+ABI=${STATICA_ABI:-$HOST_ABI}
 
 die() { printf 'bootstrap: %s\n' "$*" >&2; exit 1; }
 log() { printf 'bootstrap: %s\n' "$*" >&2; }
@@ -54,7 +59,7 @@ if ! yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses >/dev/null 2>&1; then
 fi
 
 packages=("platform-tools" "emulator" "system-images;android-${API};${IMAGE};${ABI}")
-if [ "${STATICA_ARM64:-0}" = "1" ]; then
+if [ "${STATICA_ARM64:-0}" = "1" ] && [ "$HOST_ABI" = "x86_64" ]; then
   packages+=("system-images;android-${API};google_apis_playstore;x86_64")
 fi
 if [ $# -gt 0 ]; then packages+=("$@"); fi

@@ -105,10 +105,9 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
         return Err("--memory and --cores must be greater than zero".into());
     }
 
-    // The bundled QEMU2 refuses arm guests on an x86_64 host. Instead of
-    // leaving a dead process, switch to the x86_64 image with Android's ARM
-    // native bridge; the guest then advertises arm64-v8a in abilist.
-    avd::enable_arm_translation(&mut g)?;
+    // Apply the host's ABI plan: arm64 hosts boot arm64-v8a natively, x86_64
+    // hosts serve an arm64 request through the ARM native bridge.
+    avd::apply_abi_plan(&mut g)?;
     let mut restart_for_translation = false;
     if let Ok(adb) = Adb::new(&g.serial()) {
         if g.translation && adb.alive() {
@@ -279,7 +278,7 @@ pub fn pool(
                 log(&format!("pool: starting port {port} ({}/{count})", i + 1));
                 up(ctx, &o)?;
                 let mut pg = Guest::new(o.api, o.image.clone(), o.abi.clone(), Some(port));
-                avd::enable_arm_translation(&mut pg)?;
+                avd::apply_abi_plan(&mut pg)?;
                 rows.push(format!("{port}\t{}\n", pg.name()));
                 let _ = fs::write(&state, rows.concat());
             }
@@ -2926,7 +2925,8 @@ pub fn doctor(ctx: &Ctx) -> Result<(), String> {
     let adb_ok = adb::adb_path().is_file();
     let emu_ok = avd::emulator_bin().is_file();
     let java = util::java_home();
-    let kvm = Path::new("/dev/kvm").exists();
+    let kvm = avd::kvm_usable();
+    let hvf = cfg!(target_os = "macos");
     let avds: Vec<String> = fs::read_dir(avd::avd_home())
         .map(|rd| {
             rd.flatten()
@@ -2952,7 +2952,17 @@ pub fn doctor(ctx: &Ctx) -> Result<(), String> {
             java.as_ref().map(|j| j.display().to_string()).unwrap_or_else(|| "missing (run bootstrap)".into())
         ),
         format!("host arch: {host}"),
-        format!("kvm: {}", if kvm { "available" } else { "absent (TCG software emulation)" }),
+        format!("default abi: {}", avd::default_abi()),
+        format!(
+            "accel: {}",
+            if hvf {
+                "hvf (macOS)"
+            } else if kvm {
+                "kvm"
+            } else {
+                "tcg (software emulation)"
+            }
+        ),
         format!("host cpus: {cpus}"),
         format!("avds: {}", if avds.is_empty() { "none".to_string() } else { avds.join(", ") }),
         format!(
@@ -2974,22 +2984,33 @@ pub fn doctor(ctx: &Ctx) -> Result<(), String> {
                 avd::DEFAULT_API
             )),
         }
+    } else if avd::host_abi() == avd::HostAbi::Arm64 {
+        lines.push(format!(
+            "arm64: native arm64-v8a system images (default `--abi {}`)",
+            avd::default_abi()
+        ));
+    } else {
+        warnings.push(format!("host arch {host}: no matching Android system images"));
     }
     // Warn about AVDs this host's emulator cannot execute natively.
     for name in &avds {
         if let Some(abi) = avd::avd_abi(name) {
-            if abi.starts_with("arm") && adb::host_is_x86() {
-                warnings.push(format!(
+            match avd::host_abi() {
+                avd::HostAbi::X86 if abi.starts_with("arm") => warnings.push(format!(
                     "{name}: native {abi} AVD cannot boot on {host}; `up --abi arm64-v8a` uses the translation layer instead"
-                ));
+                )),
+                avd::HostAbi::Arm64 if abi.starts_with("x86") => warnings.push(format!(
+                    "{name}: native {abi} AVD cannot boot on {host}; use `up --abi arm64-v8a`"
+                )),
+                _ => {}
             }
         }
     }
     if !emu_ok {
         warnings.push("no SDK emulator: local guests cannot start; `statica connect` still works".to_string());
     }
-    if !kvm && emu_ok {
-        warnings.push("no /dev/kvm: guests run under TCG (slow, 4-7 min cold boot)".to_string());
+    if !hvf && !kvm && emu_ok {
+        warnings.push("no usable /dev/kvm: guests run under TCG (slow, 4-7 min cold boot)".to_string());
     }
     if let Some(fs) = util::fs_type(&avd::avd_home()) {
         if fs == "overlay" || fs == "aufs" {
