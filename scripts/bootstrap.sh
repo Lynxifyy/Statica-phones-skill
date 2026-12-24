@@ -3,6 +3,7 @@
 #
 # Usage: bootstrap.sh [extra sdkmanager packages...]
 # Env:   ANDROID_HOME (default: $HOME/.statica/sdk), CMDLINE_TOOLS_VERSION,
+#        STATICA_CMDLINE_SHA256 (pin the tools zip checksum),
 #        STATICA_ARM64=1 (also install the x86_64 Play image used by the arm64 layer)
 set -euo pipefail
 
@@ -19,12 +20,27 @@ command -v java >/dev/null || die "no java found; install a JDK 17+ first (Debia
 command -v unzip >/dev/null || die "unzip is required"
 command -v curl >/dev/null || die "curl is required"
 
+mkdir -p "$SDK"
+avail_kb=$(df -Pk "$SDK" 2>/dev/null | awk 'NR==2{print $4}')
+if [ -n "${avail_kb:-}" ] && [ "$avail_kb" -lt 8000000 ]; then
+  log "warning: under 8 GB free under $SDK; system images and AVDs need several GB"
+fi
+mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+if [ "${mem_kb:-0}" -lt 4000000 ]; then
+  log "warning: under 4 GB RAM; the emulator (especially TCG) will be very slow"
+fi
+
 mkdir -p "$SDK/cmdline-tools"
 if [ ! -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then
   log "downloading command-line tools"
   tmp=$(mktemp -d)
   curl -fsSL -o "$tmp/tools.zip" \
     "https://dl.google.com/android/repository/commandlinetools-linux-${CMDLINE_TOOLS_VERSION}_latest.zip"
+  if [ -n "${STATICA_CMDLINE_SHA256:-}" ]; then
+    echo "${STATICA_CMDLINE_SHA256}  $tmp/tools.zip" | sha256sum -c - \
+      || die "command-line tools checksum mismatch (STATICA_CMDLINE_SHA256)"
+  fi
+  unzip -tq "$tmp/tools.zip" >/dev/null || die "downloaded command-line tools zip is corrupt"
   unzip -q "$tmp/tools.zip" -d "$SDK/cmdline-tools"
   rm -rf "$SDK/cmdline-tools/latest"
   mv "$SDK/cmdline-tools/cmdline-tools" "$SDK/cmdline-tools/latest"
@@ -33,7 +49,9 @@ fi
 
 SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
 log "accepting licenses"
-yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses >/dev/null 2>&1 || true
+if ! yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses >/dev/null 2>&1; then
+  log "warning: sdkmanager --licenses exited non-zero (often harmless if licenses were already accepted)"
+fi
 
 packages=("platform-tools" "emulator" "system-images;android-${API};${IMAGE};${ABI}")
 if [ "${STATICA_ARM64:-0}" = "1" ]; then
@@ -45,7 +63,9 @@ log "installing: ${packages[*]}"
 
 if command -v cargo >/dev/null; then
   log "building the statica CLI (Rust)"
-  "$(dirname "$0")/statica-build.sh" >/dev/null || log "CLI build failed; phone.sh still works"
+  if ! "$(dirname "$0")/statica-build.sh" >/tmp/statica-build.log 2>&1; then
+    log "CLI build failed; see /tmp/statica-build.log (scripts/phone.sh still works)"
+  fi
 else
   log "cargo not found: the Rust CLI is optional, scripts/phone.sh works without it"
   log "install Rust for the faster CLI: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"

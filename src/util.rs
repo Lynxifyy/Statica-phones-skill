@@ -1,5 +1,8 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn log(msg: &str) {
     let mut err = std::io::stderr().lock();
@@ -59,10 +62,20 @@ pub fn read_trim(path: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Write `body` to `path` via a uniquely named sibling temp file, then rename.
+/// The temp name keeps the original extension and adds pid + a process-wide
+/// counter so concurrent writers never clobber each other's staging file.
 pub fn write_atomic(path: &Path, body: &str) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut name = path.file_name().map(|n| n.to_owned()).unwrap_or_default();
+    name.push(format!(".tmp.{pid}.{seq}"));
+    let tmp = path.with_file_name(name);
     std::fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename {}: {e}", path.display())
+    })
 }
 
 pub fn median(mut v: Vec<f64>) -> f64 {
@@ -161,15 +174,54 @@ pub fn snapshot_fs_ok(fstype: &str) -> bool {
     !matches!(fstype, "overlay" | "overlayfs" | "aufs")
 }
 
+/// Snapshot support for the filesystem that will hold `path`. `path` may not
+/// exist yet, so resolve the nearest existing ancestor before asking
+/// `/proc/mounts` (an unresolvable path must not be reported as supported).
 pub fn snapshots_supported_at(path: &Path) -> bool {
-    fs_type(path)
-        .map(|t| snapshot_fs_ok(&t))
-        .unwrap_or(true)
+    let mut probe = path;
+    let existing = loop {
+        if probe.exists() {
+            break Some(probe);
+        }
+        match probe.parent() {
+            Some(parent) if parent != probe => probe = parent,
+            _ => break None,
+        }
+    };
+    match existing.and_then(fs_type) {
+        Some(t) => snapshot_fs_ok(&t),
+        None => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_atomic_preserves_extension_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!("statica-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("config.ini");
+        write_atomic(&f, "a=1\n").unwrap();
+        write_atomic(&f, "a=2\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "a=2\n");
+        let temp_left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(temp_left.is_empty(), "temp files left behind: {temp_left:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn snapshots_supported_resolves_missing_ancestor() {
+        let dir = std::env::temp_dir();
+        let missing = dir.join("statica-missing-dir").join("nested").join("snap");
+        let expected = fs_type(&dir).map(|t| snapshot_fs_ok(&t)).unwrap_or(false);
+        assert_eq!(snapshots_supported_at(&missing), expected);
+    }
 
     #[test]
     fn overlay_filesystems_are_not_snapshot_safe() {

@@ -43,7 +43,10 @@ impl Node {
     }
 
     pub fn meaningful(&self) -> bool {
-        !(self.text.is_empty() && self.desc.is_empty() && self.id.is_empty())
+        // A clickable node with no label is still an actionable target (icon
+        // buttons, custom views, game HUDs), so keep it in the rendered tree.
+        self.clickable
+            || !(self.text.is_empty() && self.desc.is_empty() && self.id.is_empty())
     }
 }
 
@@ -58,14 +61,25 @@ pub fn parse(xml: &str) -> Vec<Node> {
     let mut depth = 0usize;
     while i < bytes.len() {
         let rest = &xml[i..];
-        if rest.starts_with("</node") {
+        // Consume whichever comes first: a child `<node` or a `</node`. The
+        // previous code jumped straight to the next opening tag, so any
+        // `</node>` between siblings was skipped and depth drifted upward.
+        let open = rest.find("<node");
+        let close = rest.find("</node");
+        let next_close = match (open, close) {
+            (Some(o), Some(c)) => c < o,
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            (None, None) => break,
+        };
+        if next_close {
+            let pos = close.unwrap_or(0);
             depth = depth.saturating_sub(1);
-            i += rest.find('>').map(|p| p + 1).unwrap_or(rest.len());
+            let tail = &rest[pos..];
+            i += pos + tail.find('>').map(|p| p + 1).unwrap_or(tail.len());
             continue;
         }
-        let Some(pos) = rest.find("<node") else {
-            break;
-        };
+        let pos = open.unwrap_or(0);
         let start = i + pos;
         let after = xml[start + 5..].chars().next();
         if !matches!(after, Some(c) if c == '>' || c == '/' || c.is_whitespace()) {
@@ -186,11 +200,42 @@ fn parse_bounds(s: &str) -> Option<(i32, i32, i32, i32)> {
 }
 
 fn unescape(s: &str) -> String {
-    s.replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp..];
+        let decoded = tail.find(';').and_then(|semi| {
+            let ent = &tail[1..semi];
+            let ch = match ent {
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "amp" => Some('&'),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                }
+                _ if ent.starts_with('#') => {
+                    ent[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            ch.map(|c| (c, semi))
+        });
+        match decoded {
+            Some((ch, semi)) => {
+                out.push(ch);
+                rest = &tail[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 pub fn find<'a>(nodes: &'a [Node], q: &str) -> Option<&'a Node> {
@@ -293,6 +338,41 @@ mod tests {
 
     fn ui_find_label(nodes: &[Node], q: &str) -> Option<(i32, i32)> {
         find(nodes, q).map(|n| n.center())
+    }
+
+    #[test]
+    fn depth_does_not_drift_after_nested_children() {
+        let xml = r#"<node text="root">
+  <node text="a"><node text="a1"/><node text="a2"/></node>
+  <node text="b"/>
+  <node text="c"><node text="c1"><node text="c1x"/></node></node>
+  <node text="d"/>
+</node>"#;
+        let nodes = parse(xml);
+        let depth = |t: &str| nodes.iter().find(|n| n.text == t).unwrap().depth;
+        assert_eq!(depth("root"), 0);
+        assert_eq!(depth("a"), 1);
+        assert_eq!(depth("a1"), 2);
+        assert_eq!(depth("a2"), 2);
+        assert_eq!(depth("b"), 1);
+        assert_eq!(depth("c"), 1);
+        assert_eq!(depth("c1"), 2);
+        assert_eq!(depth("c1x"), 3);
+        assert_eq!(depth("d"), 1);
+    }
+
+    #[test]
+    fn unescapes_numeric_entities() {
+        let xml = r#"<node text="line&#10;tab&#9;hex&#x27;q&#X22;" class="x" bounds="[0,0][1,1]"/>"#;
+        let nodes = parse(xml);
+        assert_eq!(nodes[0].text, "line\ntab\thex'q\"");
+    }
+
+    #[test]
+    fn clickable_blank_nodes_are_meaningful() {
+        let n = Node { clickable: true, ..Node::default() };
+        assert!(n.meaningful());
+        assert!(!Node::default().meaningful());
     }
 
     #[test]

@@ -145,6 +145,15 @@ same device layer over HTTP, so a human opens a browser instead of a terminal:
 python3 server.py --port 12000     # then open http://localhost:12000
 ```
 
+It listens on `127.0.0.1` by default. Add `--bind 0.0.0.0` only on a trusted,
+isolated host to expose it to the network, and consider `STATICA_WEB_TOKEN=...`
+to require an `X-Statica-Token` header (or `?token=`) on API calls and the
+WebSocket PTY; cross-origin WebSocket upgrades are rejected. APK uploads are
+capped by `STATICA_MAX_UPLOAD` (default 2 GiB), and `.xapk`/`.apks` bundles
+install their split APKs and push their `.obb` assets to the guest.
+The server honours `STATICA_AVD_HOME`, writes `emulator-<port>.pid` like the
+CLI, and records TCG/latency flags in `web/data/`.
+
 | Route | What it does |
 | --- | --- |
 | `/` (site) | Marketing/showcase page with a terminal theme, live stats, and real framebuffer captures of a real app running on the emulated phone and tablet |

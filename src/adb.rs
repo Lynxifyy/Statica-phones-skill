@@ -116,12 +116,29 @@ impl Adb {
         c
     }
 
+    /// Per-subcommand timeout. Cheap liveness probes must fail fast; only
+    /// genuinely long operations (install, pull, recording) get the ceiling.
+    /// `STATICA_ADB_TIMEOUT` still overrides everything.
+    fn default_timeout(args: &[&str]) -> Duration {
+        let joined = args.join(" ");
+        match args.first().copied().unwrap_or("") {
+            "get-state" | "getprop" | "pidof" | "devices" | "wait-for-device" => {
+                Duration::from_secs(30)
+            }
+            "emu" => Duration::from_secs(120),
+            "shell" if joined.contains("screencap") || joined.contains("uiautomator") => {
+                Duration::from_secs(120)
+            }
+            _ => Duration::from_secs(1800),
+        }
+    }
+
     pub fn output(&self, args: &[&str]) -> Result<Output, String> {
         let timeout = std::env::var("STATICA_ADB_TIMEOUT")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .map(Duration::from_secs)
-            .unwrap_or_else(|| Duration::from_secs(1800));
+            .unwrap_or_else(|| Self::default_timeout(args));
         let mut c = self.base();
         c.args(args)
             .stdin(Stdio::null())
@@ -207,6 +224,16 @@ impl Adb {
         Ok(o.stdout)
     }
 
+    fn wait_reconnect(&self) -> Result<(), String> {
+        for _ in 0..40 {
+            if self.alive() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        Err(format!("{} did not come back after 20s", self.serial))
+    }
+
     /// `adb root` restarts adbd; wait for the device to come back.
     pub fn root(&self) -> Result<String, String> {
         let out = self.out(&["root"])?;
@@ -214,29 +241,20 @@ impl Adb {
         if lower.contains("cannot run as root") || lower.contains("not allowed") {
             return Err(format!("adb root failed: {}", out.trim()));
         }
-        self.wait_reconnect();
+        self.wait_reconnect()?;
         Ok(out)
     }
 
     pub fn reboot(&self) -> Result<(), String> {
-        let _ = self.try_out(&["reboot"]);
-        self.wait_reconnect();
-        Ok(())
+        self.try_out(&["reboot"])
+            .ok_or_else(|| "adb reboot failed".to_string())?;
+        self.wait_reconnect()
     }
 
     pub fn unroot(&self) -> Result<String, String> {
         let out = self.out(&["unroot"])?;
-        self.wait_reconnect();
+        self.wait_reconnect()?;
         Ok(out)
-    }
-
-    fn wait_reconnect(&self) {
-        for _ in 0..40 {
-            if self.alive() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
     }
 
     pub fn alive(&self) -> bool {
@@ -400,5 +418,33 @@ mod tests {
     #[test]
     fn host_arch_is_known() {
         assert!(!host_arch().is_empty());
+    }
+
+    #[test]
+    fn liveness_probes_get_short_timeouts() {
+        for args in [
+            vec!["get-state"],
+            vec!["getprop", "sys.boot_completed"],
+            vec!["pidof", "system_server"],
+            vec!["devices"],
+        ] {
+            assert_eq!(
+                Adb::default_timeout(&args).as_secs(),
+                30,
+                "args: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn slow_operations_get_a_high_ceiling() {
+        assert_eq!(Adb::default_timeout(&["install", "app.apk"]).as_secs(), 1800);
+        assert_eq!(Adb::default_timeout(&["pull", "/sdcard/a"]).as_secs(), 1800);
+        assert_eq!(Adb::default_timeout(&["emu", "kill"]).as_secs(), 120);
+        assert_eq!(
+            Adb::default_timeout(&["shell", "screencap -p /sdcard/x.png"]).as_secs(),
+            120
+        );
+        assert_eq!(Adb::default_timeout(&["shell", "uiautomator dump"]).as_secs(), 120);
     }
 }

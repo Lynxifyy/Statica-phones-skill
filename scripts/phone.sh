@@ -25,7 +25,6 @@ STATE=${STATICA_STATE:-$HOME/.statica/run}
 API=35
 IMAGE=default
 ABI=x86_64
-REQUESTED_ABI=
 TRANSLATION=0
 PORT=5554
 MEMORY=2048
@@ -60,12 +59,25 @@ avd_name() {
   if [ "$PORT" = 5554 ]; then printf '%s' "$base"; else printf '%s-p%s' "$base" "$PORT"; fi
 }
 
+# avdmanager writes hw.gpu.enabled=no, which makes the emulator ignore
+# -gpu swiftshader_indirect and render a black framebuffer. Enforce the host
+# GPU on AVDs created by older runs too, not just fresh ones.
+force_gpu_config() {
+  local cfg="${STATICA_AVD_HOME:-$HOME/.android/avd}/$1.avd/config.ini"
+  [ -f "$cfg" ] || return 0
+  sed -i -E \
+    's/^hw\.gpu\.enabled=.*/hw.gpu.enabled=yes/; s/^hw\.gpu\.mode=.*/hw.gpu.mode=swiftshader_indirect/' \
+    "$cfg"
+  grep -q '^hw\.gpu\.enabled=' "$cfg" || echo 'hw.gpu.enabled=yes' >>"$cfg"
+  grep -q '^hw\.gpu\.mode=' "$cfg" || echo 'hw.gpu.mode=swiftshader_indirect' >>"$cfg"
+}
+
 parse_up_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --api) API=$2; shift 2 ;;
       --image) IMAGE=$2; shift 2 ;;
-      --abi) REQUESTED_ABI=$2; ABI=$2; shift 2 ;;
+      --abi) ABI=$2; shift 2 ;;
       --memory) MEMORY=$2; shift 2 ;;
       --cores) CORES=$2; shift 2 ;;
       --cold) COLD=1; shift ;;
@@ -92,6 +104,7 @@ ensure_avd() {
       log "installing missing $pkg"
       yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "$pkg" >/dev/null
     fi
+    force_gpu_config "$name"
     return
   fi
   log "creating AVD $name"
@@ -130,9 +143,11 @@ cmd_up() {
   local note=""
   [ "$TRANSLATION" = 1 ] && note=", arm64 translation"
   log "booting $(avd_name) on port $PORT ($ACCEL$note)"
+  local coldflag=""
+  if [ "$COLD" = 1 ]; then coldflag="-wipe-data"; log "cold boot: wiping AVD data"; fi
   # shellcheck disable=SC2086
   nohup "$EMULATOR" -avd "$(avd_name)" \
-    -port "$PORT" -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
+    -port "$PORT" -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics $coldflag \
     -gpu swiftshader_indirect -camera-back none -camera-front none \
     -memory "$MEMORY" -cores "$CORES" $ACCEL \
     >"$logfile" 2>&1 &
@@ -275,11 +290,23 @@ cmd_shot() {
   local s; s=$(serial)
   local out=${1:-statica-shot-$(date +%Y%m%d-%H%M%S).png}
   mkdir -p "$(dirname "$out")"
-  "$ADB" -s "$s" exec-out screencap -p >"$out"
-  [ -s "$out" ] || die "screenshot is empty (device may be asleep or showing a secure window)"
-  # shellcheck disable=SC2059
-  [ "$(head -c 4 "$out" | od -An -tx1 | tr -d ' \n')" = "89504e47" ] || die "$out is not a PNG"
-  echo "$out"
+  local attempt size
+  for attempt in 1 2 3 4; do
+    "$ADB" -s "$s" exec-out screencap -p >"$out" 2>/dev/null || true
+    if [ -s "$out" ] && [ "$(head -c 4 "$out" | od -An -tx1 | tr -d ' \n')" = "89504e47" ]; then
+      size=$(wc -c <"$out")
+      # A uniform/black SwiftShader frame compresses to a tiny PNG; a rendered
+      # UI is much larger. Retry, then warn rather than fail on a heuristic.
+      if [ "$size" -ge 8000 ]; then
+        echo "$out"; return 0
+      fi
+      if [ "$attempt" -lt 4 ]; then sleep 2; continue; fi
+      log "warning: $out looks uniform/black (${size} bytes); the guest may not have composed a frame"
+      echo "$out"; return 0
+    fi
+    sleep 2
+  done
+  die "screenshot is empty or not a PNG (device may be asleep or showing a secure window)"
 }
 
 cmd_ui() {
@@ -338,7 +365,7 @@ cmd_key() {
   [ $# -ge 1 ] || die "key needs a keycode or name (e.g. 4, HOME, ENTER)"
   local key=$1
   case "$key" in
-    HOME|BACK|ENTER|TAB|ESCAPE|POWER|MENU|DEL|SPACE|UP|DOWN|LEFT|RIGHT) key=$key ;;
+    HOME|BACK|ENTER|TAB|ESCAPE|POWER|MENU|DEL|SPACE|UP|DOWN|LEFT|RIGHT) : ;;
     *) [[ "$key" =~ ^[0-9]+$ ]] || die "unknown key: $key" ;;
   esac
   "$ADB" -s "$(serial)" shell input keyevent "$key"

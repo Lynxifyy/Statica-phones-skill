@@ -9,13 +9,16 @@ A stdlib-only HTTP server exposing:
   * a live logcat overlay stream per device, with app filtering
   * usage tracking per device (booted minutes, cumulative CPU time, peak RAM)
 
-Run:  python3 server.py [--port 12000] [--bind 0.0.0.0]
+Run:  python3 server.py [--port 12000] [--bind 127.0.0.1]
 Env:  ANDROID_HOME, STATICA_HOME (state dir, default ~/.statica)
+      STATICA_WEB_TOKEN (optional bearer token required for mutating calls)
+      STATICA_MAX_UPLOAD (max APK upload bytes, default 2 GiB)
 """
 from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -59,11 +62,47 @@ ADB = ANDROID_HOME / "platform-tools" / "adb"
 EMULATOR = ANDROID_HOME / "emulator" / "emulator"
 AVDMANAGER = ANDROID_HOME / "cmdline-tools" / "latest" / "bin" / "avdmanager"
 STATE = Path(os.environ.get("STATICA_STATE", str(Path.home() / ".statica/run")))
-ANDROID_AVD_HOME = Path(os.environ.get("ANDROID_AVD_HOME", str(Path.home() / ".android/avd")))
+ANDROID_AVD_HOME = Path(
+    os.environ.get("STATICA_AVD_HOME")
+    or os.environ.get("ANDROID_AVD_HOME", str(Path.home() / ".android/avd"))
+)
 
 PORT = int(os.environ.get("STATICA_WEB_PORT", "12000"))
+# Optional shared secret. When set, mutating requests and the WebSocket PTY
+# must present it (`X-Statica-Token` header or `?token=` query).
+WEB_TOKEN = os.environ.get("STATICA_WEB_TOKEN", "").strip()
+MAX_UPLOAD = int(os.environ.get("STATICA_MAX_UPLOAD", str(2 * 1024 ** 3)))
+MAX_BUNDLE_UNCOMPRESSED = int(
+    os.environ.get("STATICA_MAX_BUNDLE", str(8 * 1024 ** 3))
+)
 TCG_ENV = dict(os.environ)
-TCG_ENV["ANDROID_I_WANT_MY_TCG"] = "yes"
+
+
+def _kvm_usable() -> bool:
+    """True only when /dev/kvm can actually be opened read/write."""
+    try:
+        os.close(os.open("/dev/kvm", os.O_RDWR))
+        return True
+    except OSError:
+        return False
+
+
+def token_ok(supplied: Optional[str]) -> bool:
+    """Validate a request token when STATICA_WEB_TOKEN is configured."""
+    if not WEB_TOKEN:
+        return True
+    return hmac.compare_digest(supplied or "", WEB_TOKEN)
+
+
+def origin_matches(origin: Optional[str], host: Optional[str]) -> bool:
+    """Same-origin check for WebSocket upgrades (blocks cross-site hijacking).
+
+    A missing Origin header is allowed: non-browser ADB-like clients do not
+    send one, and the default loopback bind already keeps them local.
+    """
+    if not origin:
+        return True
+    return bool(host) and urllib.parse.urlparse(origin).netloc == host
 
 PROFILES = {
     "phone":  {"avd": "statica-phone",   "port": 5554, "profile": "pixel_6",      "memory": 2048, "cores": 2, "desc": "Pixel 6 · 1080x2400"},
@@ -250,18 +289,29 @@ def activate(did: str) -> dict:
         return dev
     STATE.mkdir(parents=True, exist_ok=True)
     out = STATE / f"emulator-{dev['port']}.log"
-    accel = "on" if Path("/dev/kvm").exists() else "off"
+    accel = "on" if _kvm_usable() else "off"
     cmd = [str(EMULATOR), "-avd", dev["avd"], "-no-window", "-gpu", "swiftshader_indirect",
            "-no-boot-anim", "-no-audio", "-accel", accel, "-port", str(dev["port"]),
            "-no-snapshot-save", "-memory", str(dev["memory"]), "-cores", str(dev["cores"]),
            "-wipe-data" if dev.get("wipe") else "-no-snapshot"]
     dev["wipe"] = False
+    env = dict(TCG_ENV)
+    if accel == "on":
+        env.pop("ANDROID_I_WANT_MY_TCG", None)
+    else:
+        env["ANDROID_I_WANT_MY_TCG"] = "yes"
     log(f"activating {did}: {' '.join(x for x in cmd if x != '-no-snapshot')}")
     with open(out, "w") as f:
         f.write(" ".join(cmd) + "\n")
         f.flush()
-        subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, env=TCG_ENV,
-                         start_new_session=True)
+        proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, env=env,
+                                start_new_session=True)
+    # Record the pid so the CLI (`statica down`) and this server can stop a
+    # web-launched emulator with the same bookkeeping the Rust binary uses.
+    try:
+        (STATE / f"emulator-{dev['port']}.pid").write_text(f"{proc.pid}\n")
+    except OSError as e:
+        log(f"could not write pid file for {did}: {e}")
     dev["status"] = "booting"
     dev["last_active"] = time.time()
     devices = load_devices()
@@ -664,6 +714,15 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, code=200):
         self._send(code, json.dumps(obj, default=str), "application/json; charset=utf-8")
 
+    def _authorized(self, q) -> bool:
+        """Enforce STATICA_WEB_TOKEN when one is configured."""
+        supplied = self.headers.get("X-Statica-Token") or (q.get("token") or [""])[0]
+        return token_ok(supplied)
+
+    def _origin_ok(self) -> bool:
+        """Reject cross-site WebSocket hijacking: Origin must match Host."""
+        return origin_matches(self.headers.get("Origin"), self.headers.get("Host"))
+
     def _serve_file(self, path: Optional[Path], root: Optional[Path] = None):
         if path is None:
             self._send(404, "not found")
@@ -691,6 +750,9 @@ class Handler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
         path = u.path.rstrip("/") or "/"
+        if path.startswith("/api") and not self._authorized(q):
+            self._json({"error": "unauthorized"}, 401)
+            return
 
         # ---- static site + recorded clips
         if path != "/api" and not path.startswith("/api/"):
@@ -801,6 +863,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
+        if not self._authorized(q):
+            self._json({"error": "unauthorized"}, 401)
+            return
         parts = u.path.rstrip("/").split("/")       # /api/...
         if len(parts) < 5 or parts[1] != "api" or parts[2] != "devices":
             self._send(404, "not found"); return
@@ -812,6 +877,9 @@ class Handler(BaseHTTPRequestHandler):
             ln = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             self._json({"error": "invalid content length"}, 400)
+            return
+        if ln > MAX_UPLOAD:
+            self._json({"error": f"upload too large (max {MAX_UPLOAD} bytes)"}, 413)
             return
         body = self.rfile.read(ln) if ln else b""
         if d is not None and what not in ("activate", "deactivate", "wipe", "create", "connect") and not is_running(d):
@@ -945,41 +1013,85 @@ class Handler(BaseHTTPRequestHandler):
 
     def _install_apk(self, d, body: bytes, filename: str) -> Optional[str]:
         name = os.path.basename(urllib.parse.unquote(filename or "app.apk")) or "app.apk"
+        if not body:
+            log("empty APK upload")
+            return None
+        if len(body) > MAX_UPLOAD:
+            log(f"upload {name} is {len(body)} bytes; over the {MAX_UPLOAD} byte limit")
+            return None
         apk = DATA / f"upload-{time.time_ns()}-{name}"
         apk.write_bytes(body)
         suffix = Path(name).suffix.lower()
         tmpdir: Optional[tempfile.TemporaryDirectory] = None
         try:
+            before = third_party_packages(d)
             if suffix in (".apks", ".xapk"):
                 tmpdir = tempfile.TemporaryDirectory(prefix="statica-bundle-")
                 files = []
+                obbs = []
+                total = 0
                 with zipfile.ZipFile(apk) as z:
                     for info in z.infolist():
-                        if info.is_dir() or not info.filename.lower().endswith(".apk"):
+                        if info.is_dir():
                             continue
+                        low = info.filename.lower()
+                        if not (low.endswith(".apk") or low.endswith(".obb")):
+                            continue
+                        # Bound the decompressed size before extracting so a
+                        # zip bomb cannot exhaust memory or disk.
+                        total += info.file_size
+                        if total > MAX_BUNDLE_UNCOMPRESSED:
+                            log(f"bundle {name} decompresses past {MAX_BUNDLE_UNCOMPRESSED} bytes")
+                            return None
                         # Flatten members: archives are untrusted and must not
-                        # be allowed to choose an extraction path.
-                        dest = Path(tmpdir.name) / f"{len(files):03d}-{Path(info.filename).name}"
-                        dest.write_bytes(z.read(info))
-                        files.append(dest)
+                        # be allowed to choose an extraction path. APKs get a
+                        # numeric prefix; obb files keep their exact basename
+                        # because games look them up by name.
+                        if low.endswith(".apk"):
+                            dest = Path(tmpdir.name) / f"{len(files):03d}-{Path(info.filename).name}"
+                            dest.write_bytes(z.read(info))
+                            files.append(dest)
+                        else:
+                            obb_dir = Path(tmpdir.name) / "obb"
+                            obb_dir.mkdir(exist_ok=True)
+                            dest = obb_dir / Path(info.filename).name
+                            dest.write_bytes(z.read(info))
+                            obbs.append(dest)
                 if not files:
                     log(f"bundle {name} contains no APKs")
                     return None
-                pkg = apk_package(files[0])
+                # Split APKs share one package id, but prefer the base APK so
+                # the reported package is never a config split.
+                base = next((f for f in files if "base" in f.name.lower()), files[0])
+                pkg = apk_package(base)
                 cmd = [str(ADB), "-s", serial_of(d), "install-multiple", "-r", "-g", "-t"] + [str(f) for f in files]
-                rc, out = sh(cmd, timeout=900)
+                rc, out = sh(cmd, timeout=1800)
             else:
                 pkg = apk_package(apk)
                 # A ~480 MB APK under TCG can take several minutes.
-                rc, out = sh([str(ADB), "-s", serial_of(d), "install", "-r", "-g", "-t", str(apk)], timeout=900)
+                rc, out = sh([str(ADB), "-s", serial_of(d), "install", "-r", "-g", "-t", str(apk)], timeout=1800)
             if rc != 0 or "Success" not in out:
                 log(f"install failed for {name}: {out.strip()[:400]}")
                 return None
             if not pkg:
-                r = sh([str(ADB), "-s", serial_of(d), "shell", "pm", "list", "packages", "-3"])
-                if r[0] == 0:
-                    lines = [ln.split("package:")[-1].strip() for ln in r[1].splitlines() if ln.startswith("package:")]
-                    pkg = lines[-1] if lines else None
+                # A split bundle installed fine but we could not read its id;
+                # compare the third-party package set instead of guessing.
+                after = third_party_packages(d)
+                new = sorted(after - before)
+                if len(new) == 1:
+                    pkg = new[0]
+                else:
+                    log(f"could not determine installed package (new: {new})")
+            if pkg and suffix in (".apks", ".xapk") and obbs:
+                remote_dir = f"/sdcard/Android/obb/{pkg}"
+                sh([str(ADB), "-s", serial_of(d), "shell", "mkdir", "-p", remote_dir], timeout=60)
+                for obb in obbs:
+                    rc2, out2 = sh(
+                        [str(ADB), "-s", serial_of(d), "push", str(obb), f"{remote_dir}/{Path(obb).name}"],
+                        timeout=1800,
+                    )
+                    if rc2 != 0:
+                        log(f"obb push failed for {Path(obb).name}: {out2.strip()[:200]}")
             return pkg
         except (zipfile.BadZipFile, OSError) as e:
             log(f"install failed for {name}: {e}")
@@ -1046,6 +1158,12 @@ class Handler(BaseHTTPRequestHandler):
         """
         if self.headers.get("Upgrade", "").lower() != "websocket":
             self._send(426, "websocket upgrade required", "text/plain")
+            return
+        if not self._origin_ok():
+            self._send(403, "cross-origin websocket blocked", "text/plain")
+            return
+        if not self._authorized(q):
+            self._send(401, "unauthorized", "text/plain")
             return
         key = self.headers.get("Sec-WebSocket-Key", "")
         if not key:
@@ -1153,6 +1271,17 @@ def apk_package(apk: Path) -> Optional[str]:
     return m.group(1) if m else None
 
 
+def third_party_packages(d) -> set[str]:
+    rc, out = sh([str(ADB), "-s", serial_of(d), "shell", "pm", "list", "packages", "-3"], timeout=60)
+    if rc != 0:
+        return set()
+    return {
+        ln.split("package:")[-1].strip()
+        for ln in out.splitlines()
+        if ln.startswith("package:")
+    }
+
+
 def screen_size(d):
     rc, out = adb(d, "shell", "wm", "size")
     if rc == 0:
@@ -1168,7 +1297,7 @@ def main():
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=PORT)
-    ap.add_argument("--bind", default="0.0.0.0")
+    ap.add_argument("--bind", default="127.0.0.1")
     args = ap.parse_args()
     DATA.mkdir(parents=True, exist_ok=True)
     load_devices()

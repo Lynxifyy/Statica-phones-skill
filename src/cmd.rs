@@ -1205,35 +1205,59 @@ fn input_text_arg(s: &str) -> String {
     s.replace(' ', "%s")
 }
 
+/// Standard base64, used to ship text to ADBKeyboard without the shell
+/// mangling quotes, `$`, newlines or non-ASCII bytes.
+fn b64(input: &[u8]) -> String {
+    const TAB: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+        out.push(TAB[(n >> 18) as usize & 63] as char);
+        out.push(TAB[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { TAB[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TAB[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
 pub fn text(ctx: &Ctx, s: &str) -> Result<(), String> {
     let adb = ctx.adb()?;
-    if !s.is_ascii() && adb.sh_try("pm path com.android.adbkeyboard 2>/dev/null").is_some() {
-        // ADBKeyboard is the only reliable way to inject Unicode/emoji; the
-        // stock `input text` uses the virtual keymap and drops them.
-        let prev = adb
-            .sh("settings get secure default_input_method")
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        adb.sh("ime enable com.android.adbkeyboard/.AdbIME")?;
-        adb.sh("ime set com.android.adbkeyboard/.AdbIME")?;
-        let sent = adb.sh(&format!("am broadcast -a ADB_INPUT_TEXT --es msg {}", shq(s)));
-        if !prev.is_empty() && prev != "null" {
-            let _ = adb.sh(&format!(
-                "settings put secure default_input_method {}",
-                shq(&prev)
+    // Non-ASCII, newlines and other control characters break the stock
+    // `input text` keymap, so route them through ADBKeyboard.
+    let needs_ime = !s.is_ascii() || s.chars().any(|c| c.is_control());
+    if needs_ime {
+        let installed = adb
+            .sh_try("pm path com.android.adbkeyboard 2>/dev/null")
+            .is_some_and(|o| !o.trim().is_empty());
+        if installed {
+            let prev = adb
+                .sh("settings get secure default_input_method")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            adb.sh("ime enable com.android.adbkeyboard/.AdbIME")?;
+            adb.sh("ime set com.android.adbkeyboard/.AdbIME")?;
+            let payload = b64(s.as_bytes());
+            let sent = adb.sh(&format!(
+                "am broadcast -a ADB_INPUT_B64 --es msg {}",
+                shq(&payload)
             ));
+            if !prev.is_empty() && prev != "null" {
+                let _ = adb.sh(&format!(
+                    "settings put secure default_input_method {}",
+                    shq(&prev)
+                ));
+            }
+            sent?;
+            ctx.emit(
+                &format!("typed {s:?} via ADBKeyboard (base64)"),
+                &format!("{{\"typed\":{},\"ime\":\"adbkeyboard\"}}", jstr(s)),
+            );
+            return Ok(());
         }
-        sent?;
-        ctx.emit(
-            &format!("typed {s:?} via ADBKeyboard"),
-            &format!("{{\"typed\":{},\"ime\":\"adbkeyboard\"}}", jstr(s)),
-        );
-        return Ok(());
-    }
-    if !s.is_ascii() {
         return Err(
-            "non-ASCII text needs ADBKeyboard (com.android.adbkeyboard) installed and enabled; the stock `input text` throws a NullPointerException for characters outside its keymap".to_string(),
+            "non-ASCII or control text needs ADBKeyboard (com.android.adbkeyboard) installed and enabled; the stock `input text` throws a NullPointerException for characters outside its keymap".to_string(),
         );
     }
     let arg = input_text_arg(s);
@@ -1927,9 +1951,15 @@ fn record_sizes(adb: &Adb) -> Vec<String> {
 pub fn record(ctx: &Ctx, file: &Path, seconds: u32) -> Result<(), String> {
     let seconds = seconds.max(1);
     let adb = ctx.adb()?;
-    let remote = "/sdcard/statica-rec.mp4";
+    // Unique per-session remote path so two recordings never collide, and pull
+    // the result to disk instead of buffering the whole video in memory.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let remote = format!("/sdcard/statica-rec-{}-{stamp}.mp4", std::process::id());
     log(&format!("recording {seconds}s"));
-    let mut bytes = Vec::new();
+    let mut ok = false;
     for size in record_sizes(&adb) {
         for attempt in 0..2 {
             let _ = adb.sh(&format!("rm -f {remote}"));
@@ -1937,12 +1967,13 @@ pub fn record(ctx: &Ctx, file: &Path, seconds: u32) -> Result<(), String> {
                 "screenrecord --size {size} --time-limit {seconds} --bit-rate 4000000 {remote}"
             )) {
                 Ok(_) => {
-                    if let Ok(data) = adb.exec_out(&["exec-out", "cat", remote]) {
-                        if !data.is_empty() {
-                            bytes = data;
-                        }
+                    let target = file.display().to_string();
+                    if adb.out(&["pull", &remote, &target]).is_ok()
+                        && fs::metadata(file).map(|m| m.len() > 0).unwrap_or(false)
+                    {
+                        ok = true;
                     }
-                    if !bytes.is_empty() {
+                    if ok {
                         break;
                     }
                 }
@@ -1950,19 +1981,19 @@ pub fn record(ctx: &Ctx, file: &Path, seconds: u32) -> Result<(), String> {
                 Err(e) => log(&format!("screenrecord {size} failed: {e}")),
             }
         }
-        if !bytes.is_empty() {
+        if ok {
             break;
         }
     }
-    if bytes.is_empty() {
-        let _ = adb.sh(&format!("rm -f {remote}"));
+    let _ = adb.sh(&format!("rm -f {remote}"));
+    if !ok {
+        let _ = fs::remove_file(file);
         return Err("screenrecord produced no frames".into());
     }
-    fs::write(file, &bytes).map_err(|e| format!("write {}: {e}", file.display()))?;
-    let _ = adb.sh(&format!("rm -f {remote}"));
+    let bytes = fs::metadata(file).map(|m| m.len()).unwrap_or(0);
     ctx.emit(
-        &format!("{} ({})", file.display(), util::human_bytes(bytes.len() as u64)),
-        &format!("{{\"file\":{},\"bytes\":{}}}", jstr(&file.display().to_string()), bytes.len()),
+        &format!("{} ({})", file.display(), util::human_bytes(bytes)),
+        &format!("{{\"file\":{},\"bytes\":{}}}", jstr(&file.display().to_string()), bytes),
     );
     Ok(())
 }
@@ -4525,12 +4556,44 @@ pub fn camera(ctx: &Ctx) -> Result<(), String> {
 
 pub fn snapshot(ctx: &Ctx, action: &str, name: &str) -> Result<(), String> {
     let adb = ctx.adb()?;
-    let args = ["emu", "avd", "snapshot", action, name];
     let out = match action {
         "list" => adb.out(&["emu", "avd", "snapshot", "list"])?,
-        "save" | "load" | "delete" => adb.out(&args)?,
+        "save" | "load" | "delete" => {
+            let clean = name.trim();
+            if clean.is_empty() {
+                return Err("snapshot: a name is required for save/load/delete".into());
+            }
+            if clean.len() > 64
+                || !clean
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                return Err(format!(
+                    "snapshot: invalid name {clean:?} (use letters, digits, '_', '-', '.')"
+                ));
+            }
+            if action == "save" && !util::snapshots_supported_at(&avd::avd_home()) {
+                return Err(
+                    "snapshots are unsupported on this filesystem (overlayfs/aufs); use a cold boot"
+                        .to_string(),
+                );
+            }
+            adb.out(&["emu", "avd", "snapshot", action, clean])?
+        }
         other => return Err(format!("snapshot: unknown {other:?} (list|save|load|delete)")),
     };
+    if action == "load" {
+        // A loaded SwiftShader snapshot can restore to a uniform black screen
+        // and still "succeed"; surface it so callers cold-boot instead.
+        if let Some(d) = wait_display(&adb, Duration::from_secs(60)) {
+            if !d.live() {
+                return Err(format!(
+                    "snapshot {name} loaded to a uniform/black frame ({}x{}, {} byte values); cold boot with `statica up --wipe`",
+                    d.width, d.height, d.unique
+                ));
+            }
+        }
+    }
     ctx.emit(
         &format!("snapshot {action} {name}: {}", out.trim()),
         &format!("{{\"snapshot\":{},\"action\":{},\"output\":{}}}", jstr(name), jstr(action), jstr(out.trim())),
@@ -4783,6 +4846,7 @@ fn binfmt_aarch64() -> bool {
 /// path on an x86_64 host (the SDK emulator cannot execute arm guests).
 fn redroid_run_args(
     name: &str,
+    bind: &str,
     port: u16,
     image: &str,
     data_dir: &Path,
@@ -4799,7 +4863,10 @@ fn redroid_run_args(
         "--name".into(),
         name.to_string(),
         "-p".into(),
-        format!("{port}:5555"),
+        // Publish ADB on loopback by default: a privileged container exposing
+        // an unauthenticated ADB port on 0.0.0.0 is root-equivalent for the
+        // whole LAN. Remote access is an explicit `--bind` opt-in.
+        format!("{bind}:{port}:5555"),
         "-v".into(),
         format!("{}:/data", data_dir.display()),
     ];
@@ -4836,6 +4903,7 @@ pub fn redroid(ctx: &Ctx, args: &[String]) -> Result<(), String> {
     let mut name = "statica-redroid".to_string();
     let mut image: Option<String> = None;
     let mut port: Option<String> = None;
+    let mut bind = env_or("STATICA_REDROID_BIND", "127.0.0.1");
     let mut gpu = env_or(
         "STATICA_REDROID_GPU",
         if Path::new("/dev/dri/renderD128").exists() {
@@ -4859,6 +4927,7 @@ pub fn redroid(ctx: &Ctx, args: &[String]) -> Result<(), String> {
             "--height" => height = next(rest, &mut i, "--height")?,
             "--dpi" => dpi = next(rest, &mut i, "--dpi")?,
             "--fps" => fps = next(rest, &mut i, "--fps")?,
+            "--bind" => bind = next(rest, &mut i, "--bind")?,
             arg if arg.starts_with("--") => {
                 return Err(format!("redroid: unknown option {arg:?}"));
             }
@@ -4888,6 +4957,11 @@ pub fn redroid(ctx: &Ctx, args: &[String]) -> Result<(), String> {
     }
     if !matches!(gpu.as_str(), "host" | "guest") {
         return Err("redroid: --gpu must be host or guest".into());
+    }
+    if bind.is_empty() || bind.contains(':') || bind.chars().any(|c| c.is_whitespace()) {
+        return Err(format!(
+            "redroid: invalid --bind {bind:?} (use an IP such as 127.0.0.1 or 0.0.0.0)"
+        ));
     }
     for (flag, value) in [
         ("--width", &width),
@@ -4972,7 +5046,7 @@ pub fn redroid(ctx: &Ctx, args: &[String]) -> Result<(), String> {
             util::ensure_dir(&data_dir)?;
             let _ = Command::new("docker").args(["rm", "-f", &name]).output();
             let run = redroid_run_args(
-                &name, port_num, &image, &data_dir, &gpu, &width, &height, &dpi, &fps,
+                &name, &bind, port_num, &image, &data_dir, &gpu, &width, &height, &dpi, &fps,
             );
             let out = Command::new("docker")
                 .args(&run)
@@ -5254,6 +5328,7 @@ mod tests {
     fn redroid_run_args_keep_data_and_display_props() {
         let args = redroid_run_args(
             "demo",
+            "127.0.0.1",
             5556,
             "redroid/redroid:14.0.0-latest",
             Path::new("/tmp/redroid-demo"),
@@ -5264,10 +5339,22 @@ mod tests {
             "30",
         );
         assert!(args.windows(2).any(|w| w[0] == "-v" && w[1] == "/tmp/redroid-demo:/data"));
-        assert!(args.windows(2).any(|w| w[0] == "-p" && w[1] == "5556:5555"));
+        // ADB is published on loopback unless --bind asks otherwise.
+        assert!(args.windows(2).any(|w| w[0] == "-p" && w[1] == "127.0.0.1:5556:5555"));
+        assert!(!args.iter().any(|a| a == "5556:5555"));
         assert!(args.iter().any(|a| a == "androidboot.redroid_width=800"));
         assert!(args.iter().any(|a| a == "androidboot.redroid_fps=30"));
         assert!(!args.iter().any(|a| a == "--device"));
+    }
+
+    #[test]
+    fn b64_matches_standard_vectors() {
+        assert_eq!(b64(b""), "");
+        assert_eq!(b64(b"f"), "Zg==");
+        assert_eq!(b64(b"fo"), "Zm8=");
+        assert_eq!(b64(b"foo"), "Zm9v");
+        assert_eq!(b64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(b64("héllo\n".as_bytes()), "aMOpbGxvCg==");
     }
 
     #[test]

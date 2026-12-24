@@ -126,9 +126,15 @@ pub fn avd_exists(name: &str) -> bool {
 /// `-gpu swiftshader_indirect` and fall back to in-guest software rendering that
 /// composites a black framebuffer. Force host-side SwiftShader and apply the
 /// requested camera/storage profile.
-pub fn ensure_config(g: &Guest) -> Result<(), String> {
-    let cfg = avd_home().join(format!("{}.avd/config.ini", g.name()));
-    let body = std::fs::read_to_string(&cfg).map_err(|e| format!("read {}: {e}", cfg.display()))?;
+///
+/// Merge Statica-managed keys into an existing `config.ini`. A custom
+/// `disk.dataPartition.size` set on a previous run is preserved unless this
+/// run passes `--storage`.
+fn config_body(body: &str, g: &Guest) -> String {
+    let existing_storage = body.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        (k.trim() == "disk.dataPartition.size").then(|| v.trim().to_string())
+    });
     let managed = [
         "hw.gpu.enabled",
         "hw.gpu.mode",
@@ -155,10 +161,21 @@ pub fn ensure_config(g: &Guest) -> Result<(), String> {
     lines.push(format!("hw.camera.front = {}", g.camera_front));
     lines.push("hw.keyboard = yes".to_string());
     lines.push("hw.mainKeys = no".to_string());
-    if let Some(mb) = g.storage_mb {
-        lines.push(format!("disk.dataPartition.size = {mb}M"));
+    match g.storage_mb {
+        Some(mb) => lines.push(format!("disk.dataPartition.size = {mb}M")),
+        None => {
+            if let Some(v) = existing_storage {
+                lines.push(format!("disk.dataPartition.size = {v}"));
+            }
+        }
     }
-    util::write_atomic(&cfg, &(lines.join("\n") + "\n"))
+    lines.join("\n") + "\n"
+}
+
+pub fn ensure_config(g: &Guest) -> Result<(), String> {
+    let cfg = avd_home().join(format!("{}.avd/config.ini", g.name()));
+    let body = std::fs::read_to_string(&cfg).map_err(|e| format!("read {}: {e}", cfg.display()))?;
+    util::write_atomic(&cfg, &config_body(&body, g))
 }
 
 /// Install a missing system image through sdkmanager. The Play image is the
@@ -194,8 +211,16 @@ fn ensure_system_image(package: &str) -> Result<(), String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("sdkmanager: {e}"))?;
-    if let Some(stdin) = child.stdin.as_mut() {
-        let _ = stdin.write_all(b"y\ny\ny\ny\ny\ny\ny\ny\n");
+    if let Some(mut stdin) = child.stdin.take() {
+        // Feed `y` for every prompt, then close stdin so sdkmanager sees EOF.
+        // A fixed count used to hang once the image started asking more than
+        // eight times.
+        for _ in 0..64 {
+            if stdin.write_all(b"y\n").is_err() {
+                break;
+            }
+        }
+        let _ = stdin.flush();
     }
     let out = child
         .wait_with_output()
@@ -333,17 +358,34 @@ pub fn running_pid(port: u16) -> Option<u32> {
     }
 }
 
-/// Spawn the emulator detached. The returned pid is the emulator's own pid because
-/// nohup execs the binary in place.
-/// KVM when the host exposes it; software emulation otherwise. Override with
-/// `STATICA_ACCEL=on|off|auto`.
+/// Spawn the emulator detached. The returned pid is the emulator's own pid
+/// because nohup execs the binary in place.
+/// KVM when the host exposes it *and* we can open it read/write. A node that
+/// exists but is not usable (common in restricted containers) must fall back
+/// to TCG rather than making the emulator exit immediately with `-accel on`.
+/// Override with `STATICA_ACCEL=on|off|auto`.
+fn kvm_usable() -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok()
+}
+
 fn accel() -> &'static str {
     match std::env::var("STATICA_ACCEL").ok().as_deref() {
         Some("on") => "on",
         Some("off") => "off",
-        _ if Path::new("/dev/kvm").exists() => "on",
+        _ if kvm_usable() => "on",
         _ => "off",
     }
+}
+
+/// Raw pid recorded for `port`, without the live-process filter that
+/// `running_pid` applies. Boot detection needs to distinguish "pid recorded
+/// then died" (fatal) from "no pid recorded at all".
+fn pid_from_file(port: u16) -> Option<u32> {
+    util::read_trim(&pid_file(port))?.parse().ok()
 }
 
 pub fn launch(
@@ -390,8 +432,10 @@ pub fn launch(
     if wipe {
         c.arg("-wipe-data");
     }
-    c.env("ANDROID_I_WANT_MY_TCG", "yes")
-        .env("ANDROID_HOME", util::sdk_root())
+    if accel() == "off" {
+        c.env("ANDROID_I_WANT_MY_TCG", "yes");
+    }
+    c.env("ANDROID_HOME", util::sdk_root())
         .env("ANDROID_SDK_ROOT", util::sdk_root())
         .env("ANDROID_AVD_HOME", avd_home())
         .stdin(Stdio::null())
@@ -409,12 +453,17 @@ pub fn launch(
     pub fn wait_boot(adb: &Adb, timeout: Duration, port: Option<u16>) -> Result<u64, String> {
         let start = Instant::now();
         let mut last_report = 0u64;
+        let mut poll = Duration::from_millis(500);
         loop {
             if adb.booted() {
                 return Ok(start.elapsed().as_secs());
             }
             if let Some(port) = port {
-                if let Some(pid) = running_pid(port) {
+                // `running_pid` returns None once the process is gone, so it
+                // cannot tell "died during boot" from "never recorded". Read
+                // the recorded pid directly and fail fast when its /proc entry
+                // has vanished instead of waiting out the whole timeout.
+                if let Some(pid) = pid_from_file(port) {
                     if !Path::new(&format!("/proc/{pid}")).exists() {
                         return Err(format!(
                             "emulator exited during boot; see {}",
@@ -437,7 +486,10 @@ pub fn launch(
                 last_report = elapsed;
                 util::log(&format!("waiting for boot ({elapsed}s)"));
             }
-            std::thread::sleep(Duration::from_millis(500));
+            // Back off from 0.5s to 3s: polling every 500ms for a
+            // multi-minute TCG boot is needless subprocess churn.
+            std::thread::sleep(poll);
+            poll = (poll * 2).min(Duration::from_secs(3));
         }
     }
 
@@ -485,25 +537,51 @@ pub fn save_snapshot(adb: &Adb) -> Result<(), String> {
         .map(|_| ())
 }
 
+/// Does `/proc/<pid>` belong to an emulator/qemu process? Guards against
+/// killing an unrelated process that reused a stale pid from the pid file.
+fn process_is_emulator(pid: u32) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|b| {
+            let s = String::from_utf8_lossy(&b);
+            s.contains("emulator") || s.contains("qemu")
+        })
+        .unwrap_or(false)
+}
+
 pub fn stop(port: u16) -> bool {
     let serial = format!("emulator-{port}");
     let stopped = Adb::new(&serial)
         .ok()
         .and_then(|a| a.try_out(&["emu", "kill"]))
         .is_some();
-    if let Some(pid) = running_pid(port) {
+    let Some(pid) = running_pid(port) else {
+        return stopped;
+    };
+    for _ in 0..20 {
+        if !Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = std::fs::remove_file(pid_file(port));
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    if process_is_emulator(pid) {
+        let _ = Command::new("kill").arg("-15").arg(pid.to_string()).status();
         for _ in 0..20 {
             if !Path::new(&format!("/proc/{pid}")).exists() {
-                let _ = std::fs::remove_file(pid_file(port));
-                return true;
+                break;
             }
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(100));
         }
-        let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
-        let _ = std::fs::remove_file(pid_file(port));
-        return true;
+        if Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        }
+    } else {
+        util::log(&format!(
+            "pid {pid} is not an emulator process; leaving it alone"
+        ));
     }
-    stopped
+    let _ = std::fs::remove_file(pid_file(port));
+    true
 }
 
 #[cfg(test)]
@@ -537,5 +615,22 @@ mod tests {
         assert_eq!(g.requested_abi, "arm64-v8a");
         assert!(g.translation);
         assert!(g.name().contains("google_apis_playstore-x86_64"));
+    }
+
+    #[test]
+    fn config_body_preserves_storage_and_forces_host_gpu() {
+        let mut g = Guest::new(Some(DEFAULT_API), None, None, None);
+        let body = "hw.gpu.enabled = no\ndisk.dataPartition.size = 12G\nhw.ramSize = 4096\n";
+        let merged = config_body(body, &g);
+        assert!(merged.contains("hw.gpu.enabled = yes"), "{merged}");
+        assert!(merged.contains("disk.dataPartition.size = 12G"), "{merged}");
+        assert!(merged.contains("hw.ramSize = 4096"), "{merged}");
+        // Exactly one dataPartition line even though one already existed.
+        assert_eq!(merged.matches("disk.dataPartition.size").count(), 1);
+
+        g.storage_mb = Some(2048);
+        let overridden = config_body(body, &g);
+        assert!(overridden.contains("disk.dataPartition.size = 2048M"), "{overridden}");
+        assert_eq!(overridden.matches("disk.dataPartition.size").count(), 1);
     }
 }
