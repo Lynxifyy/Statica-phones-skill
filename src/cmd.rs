@@ -2985,9 +2985,10 @@ pub fn doctor(ctx: &Ctx) -> Result<(), String> {
             )),
         }
     } else if avd::host_abi() == avd::HostAbi::Arm64 {
+        let image = avd::default_image();
         lines.push(format!(
-            "arm64: native arm64-v8a system images (default `--abi {}`)",
-            avd::default_abi()
+            "arm64: {image} arm64-v8a (system-images;android-{};{image};arm64-v8a)",
+            avd::DEFAULT_API
         ));
     } else {
         warnings.push(format!("host arch {host}: no matching Android system images"));

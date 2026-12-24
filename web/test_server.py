@@ -53,6 +53,9 @@ class HostAbiTests(unittest.TestCase):
     def test_system_image_matches_the_host_abi(self):
         self.assertIn(server.HOST_ABI, ("x86_64", "arm64-v8a"))
         self.assertTrue(server.SYSTEM_IMAGE.endswith(";" + server.HOST_ABI))
+        expected = "google_apis" if server.HOST_ABI == "arm64-v8a" else "default"
+        self.assertEqual(server.IMAGE_FLAVOR, expected)
+        self.assertIn(f";{expected};{server.HOST_ABI}", server.SYSTEM_IMAGE)
 
     def test_accel_is_a_valid_emulator_flag(self):
         self.assertIn(server._accel(), ("on", "off"))

@@ -81,7 +81,8 @@ HOST_ABI = (
     if platform.machine().lower() in ("aarch64", "arm64")
     else "x86_64"
 )
-SYSTEM_IMAGE = f"system-images;android-35;default;{HOST_ABI}"
+IMAGE_FLAVOR = "google_apis" if HOST_ABI == "arm64-v8a" else "default"
+SYSTEM_IMAGE = f"system-images;android-35;{IMAGE_FLAVOR};{HOST_ABI}"
 TCG_ENV = dict(os.environ)
 
 

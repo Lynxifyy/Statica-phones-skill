@@ -57,6 +57,20 @@ pub fn default_abi() -> &'static str {
     }
 }
 
+/// Default system-image flavour. arm64 images are published as `google_apis`
+/// for every modern API, and that flavour carries Play Services; x86_64 keeps
+/// the lighter AOSP `default`.
+pub fn default_image_for(host: HostAbi) -> &'static str {
+    match host {
+        HostAbi::Arm64 => "google_apis",
+        _ => DEFAULT_IMAGE,
+    }
+}
+
+pub fn default_image() -> &'static str {
+    default_image_for(host_abi())
+}
+
 pub const GPU_MODES: &[&str] = &[
     "swiftshader_indirect",
     "angle_indirect",
@@ -90,7 +104,7 @@ impl Guest {
         let abi = abi.unwrap_or_else(|| default_abi().to_string());
         Self {
             api: api.unwrap_or(DEFAULT_API),
-            image: image.unwrap_or_else(|| DEFAULT_IMAGE.to_string()),
+            image: image.unwrap_or_else(|| default_image().to_string()),
             abi: abi.clone(),
             requested_abi: abi,
             translation: false,
@@ -662,7 +676,14 @@ mod tests {
         assert!(ABIS.contains(&default_abi()));
         assert!(GPU_MODES.contains(&DEFAULT_GPU));
         assert!(CAMERA_MODES.contains(&"none"));
-        assert!(IMAGE_PRESETS.contains(&DEFAULT_IMAGE));
+        assert!(IMAGE_PRESETS.contains(&default_image()));
+    }
+
+    #[test]
+    fn arm64_hosts_default_to_the_google_apis_image() {
+        assert_eq!(default_image_for(HostAbi::Arm64), "google_apis");
+        assert_eq!(default_image_for(HostAbi::X86), DEFAULT_IMAGE);
+        assert_eq!(default_image_for(HostAbi::Unknown), DEFAULT_IMAGE);
     }
 
     #[test]

@@ -60,7 +60,7 @@ USAGE
 DEVICE
   snapshot list|save|load|delete [NAME]   quick-boot snapshots (ext4 AVD home)
   up [--api N] [--image default|aosp_atd|google_atd|google_apis|google_apis_playstore]
-     [--abi x86_64|arm64-v8a] (default: host arch; arm64 native on arm64, libndk on x86_64)
+     [--abi x86_64|arm64-v8a] (default: host arch + image: arm64/arm64-v8a/google_apis, x86_64/default)
      [--device PROFILE] [--gpu MODE] [--audio]
      [--camera-back none|emulated|webcam0] [--camera-front ...] [--storage MB]
      [--writable-system] [--bluetooth] [--port P] [--memory MB] [--cores N] [--timeout S]

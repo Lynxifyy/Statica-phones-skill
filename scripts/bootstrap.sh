@@ -4,19 +4,26 @@
 # Usage: bootstrap.sh [extra sdkmanager packages...]
 # Env:   ANDROID_HOME (default: $HOME/.statica/sdk), CMDLINE_TOOLS_VERSION,
 #        STATICA_CMDLINE_SHA256 (pin the tools zip checksum),
-#        STATICA_ABI (default: host arch), STATICA_ARM64=1 (on x86_64 also
-#        install the Play image used by the arm64 native bridge)
+#        STATICA_ABI (default: host arch), STATICA_IMAGE (default: google_apis
+#        on arm64, default on x86_64), STATICA_ARM64=1 (on x86_64 also install
+#        the Play image used by the arm64 native bridge)
 set -euo pipefail
 
 SDK=${ANDROID_HOME:-${STATICA_SDK:-$HOME/.statica/sdk}}
 CMDLINE_TOOLS_VERSION=${CMDLINE_TOOLS_VERSION:-13114758}
 API=${STATICA_API:-35}
-IMAGE=${STATICA_IMAGE:-default}
 case "$(uname -m)" in
   aarch64|arm64) HOST_ABI=arm64-v8a ;;
   *) HOST_ABI=x86_64 ;;
 esac
 ABI=${STATICA_ABI:-$HOST_ABI}
+if [ -n "${STATICA_IMAGE:-}" ]; then
+  IMAGE=$STATICA_IMAGE
+elif [ "$HOST_ABI" = "arm64-v8a" ]; then
+  IMAGE=google_apis
+else
+  IMAGE=default
+fi
 
 die() { printf 'bootstrap: %s\n' "$*" >&2; exit 1; }
 log() { printf 'bootstrap: %s\n' "$*" >&2; }

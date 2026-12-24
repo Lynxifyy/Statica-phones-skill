@@ -23,10 +23,9 @@ AVDMANAGER="$SDK/cmdline-tools/latest/bin/avdmanager"
 STATE=${STATICA_STATE:-$HOME/.statica/run}
 
 API=35
-IMAGE=default
 case "$(uname -m)" in
-  aarch64|arm64) ABI=arm64-v8a ;;
-  *) ABI=x86_64 ;;
+  aarch64|arm64) ABI=arm64-v8a; IMAGE=google_apis ;;
+  *) ABI=x86_64; IMAGE=default ;;
 esac
 TRANSLATION=0
 PORT=5554

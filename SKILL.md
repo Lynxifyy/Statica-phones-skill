@@ -175,7 +175,8 @@ The guest is defined by three coordinates passed to `up`:
     Allocate at least 3 GB.
 - **Guest ABI** (`--abi x86_64` or `arm64-v8a`): must match the APK's native libraries.
   The default follows the host: arm64 hosts (Apple Silicon, arm64 Linux) boot
-  `system-images;android-35;<image>;arm64-v8a` natively, while x86_64 hosts boot x86_64.
+  `system-images;android-35;google_apis;arm64-v8a` (`google_apis`, override with `--image default`
+  for AOSP), while x86_64 hosts boot `system-images;android-35;default;x86_64`.
   On x86_64, `up --abi arm64-v8a` automatically boots the `google_apis_playstore` x86_64 image
   with `libndk_translation.so`; the guest advertises `abilist x86_64,arm64-v8a`, and
   `install --abi arm64-v8a` runs real AArch64 JNI code. `status` reports `arm64=translated`;
@@ -231,7 +232,7 @@ claim of one as false for this environment. `statica bench` reproduces these num
   manual. Real arm64 JNI code runs translated (slow under TCG; KVM/real hardware for games).
   The image boots in ~15 min here and can ANR under TCG; use `default` for ordinary app tests.
   If the image is missing: `sdkmanager "system-images;android-35;google_apis_playstore;x86_64"`.
-  On an arm64 host the default image is already arm64-v8a and no bridge is involved.
+  On an arm64 host the default is already `google_apis`/`arm64-v8a` and no bridge is involved.
 - **No real telephony/SMS/camera/NFC.** Emulated GPS and network shaping are available (`geo`,
   `net`); `camera` shows host webcams and guest IDs; use `--camera-back virtualscene` or `webcam0`.
 - **Bluetooth is off by default** because the emulated BT stack SIGABRTs under TCG; `--bluetooth`

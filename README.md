@@ -221,11 +221,11 @@ The static marketing site (`web/site/`) is published to
   `~/.statica/redroid/<name>/data` across `down`/`up`, and accepts `--name`, `--gpu host|guest`,
   `--width`, `--height`, `--dpi`, `--fps`. A host without binderfs (this container) cannot run
   Redroid; use `statica connect` to a phone.
-- **Native ARM64 guests.** The ABI follows the host. On an arm64 host (Apple Silicon, arm64
-  Linux) `statica up` defaults to `--abi arm64-v8a` and boots the real
-  `system-images;android-35;<image>;arm64-v8a` image natively. `--abi x86_64` there is rejected
-  with a clear error instead of leaving a dead emulator, and `doctor` reports `default abi` plus
-  the acceleration backend (`kvm`, `hvf`, or `tcg`).
+- **Native ARM64 guests.** The ABI and image follow the host. On an arm64 host (Apple Silicon,
+  arm64 Linux) `statica up` defaults to `--abi arm64-v8a --image google_apis` and boots
+  `system-images;android-35;google_apis;arm64-v8a` natively; override the flavour with `--image`.
+  `--abi x86_64` there is rejected with a clear error instead of leaving a dead emulator, and
+  `doctor` reports `default abi`, the image and the acceleration backend (`kvm`, `hvf`, or `tcg`).
 - **ARM64 compatibility layer on x86_64.** The SDK's x86_64 emulator cannot boot an arm64 guest
   (Google does not ship the aarch64 QEMU for it). `statica up --abi arm64-v8a` on x86_64 therefore
   boots the `google_apis_playstore` x86_64 image, whose `libndk_translation.so` exposes
