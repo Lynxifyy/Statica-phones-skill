@@ -1,13 +1,80 @@
 #!/usr/bin/env bash
-# Wrapper: run the Statica Phone CLI, building it once if needed.
+# Wrapper: run the Statica Phone CLI.
 #
+# Order: $STATICA_BIN, a local cargo build, then a prebuilt release binary.
 # Usage: statica <command> [args]      (same commands as the binary)
-# Env:   STATICA_BIN     use an existing binary instead of building
-#        STATICA_PREFIX  where statica-build.sh installs (default ~/.statica/bin)
+# Env:   STATICA_BIN           use an existing binary instead of building
+#        STATICA_PREFIX        where binaries are installed (default ~/.statica/bin)
+#        STATICA_RELEASE_TAG   release tag to download (default: latest)
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 BIN=${STATICA_BIN:-}
+
+prebuilt_target() {
+  case "$(uname -s):$(uname -m)" in
+    Linux:x86_64|Linux:amd64) printf '%s' x86_64-unknown-linux-gnu ;;
+    Linux:aarch64|Linux:arm64) printf '%s' aarch64-unknown-linux-gnu ;;
+    *) printf '' ;;
+  esac
+}
+
+hash_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
+
+install_prebuilt() {
+  local triple url dest tmp expected actual
+  triple=$(prebuilt_target)
+  [ -n "$triple" ] || return 1
+  command -v curl >/dev/null 2>&1 || return 1
+  dest=${STATICA_PREFIX:-$HOME/.statica/bin}/statica
+  if [ -n "${STATICA_RELEASE_TAG:-}" ]; then
+    url="https://github.com/Lynxifyy/Statica-phones-skill/releases/download/${STATICA_RELEASE_TAG}/statica-${triple}"
+  else
+    url="https://github.com/Lynxifyy/Statica-phones-skill/releases/latest/download/statica-${triple}"
+  fi
+  tmp=$(mktemp)
+  if ! curl -fsSL --retry 2 -o "$tmp" "$url"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if curl -fsSL --retry 2 -o "$tmp.sha256" "$url.sha256" 2>/dev/null; then
+    expected=$(cut -d' ' -f1 "$tmp.sha256")
+    actual=$(hash_of "$tmp")
+    if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+      rm -f "$tmp" "$tmp.sha256"
+      printf 'statica: checksum mismatch for %s\n' "$url" >&2
+      return 1
+    fi
+    rm -f "$tmp.sha256"
+  else
+    printf 'statica: warning: no checksum published for %s\n' "$url" >&2
+  fi
+  mkdir -p "$(dirname "$dest")"
+  chmod 0755 "$tmp"
+  mv "$tmp" "$dest"
+  BIN=$dest
+}
+
 if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
-  BIN=$("$HERE/statica-build.sh") || exit 1
+  if command -v cargo >/dev/null 2>&1; then
+    if BIN=$("$HERE/statica-build.sh"); then
+      exec "$BIN" "$@"
+    fi
+    printf 'statica: local build failed; trying a prebuilt release\n' >&2
+  fi
+  if ! install_prebuilt; then
+    cat >&2 <<'EOF'
+statica: no usable binary.
+  Install Rust: https://rustup.rs
+  Or download a release: https://github.com/Lynxifyy/Statica-phones-skill/releases
+  The bash fallback scripts/phone.sh works without either.
+EOF
+    exit 1
+  fi
 fi
 exec "$BIN" "$@"
