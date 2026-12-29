@@ -40,7 +40,7 @@ jobs:
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/statica" "dist/statica-${{ matrix.target }}"
           chmod +x "dist/statica-${{ matrix.target }}"
-          sha256sum "dist/statica-${{ matrix.target }}" > "dist/statica-${{ matrix.target }}.sha256"
+          (cd dist && sha256sum "statica-${{ matrix.target }}" > "statica-${{ matrix.target }}.sha256")
       - uses: actions/upload-artifact@v4
         with:
           name: statica-${{ matrix.target }}
