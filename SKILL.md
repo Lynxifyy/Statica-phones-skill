@@ -16,9 +16,9 @@ user asks for evidence that an app or OS image boots and works.
 
 Two front ends drive the same device:
 
-- `scripts/statica` — a Rust CLI (source in `src/`). Primary. One process per command, one adb
-  round-trip per fact, JSON output with `--json`, and behaviour that polls for state instead of
-  sleeping.
+- `scripts/statica` — a Rust CLI (source in `src/`). Primary. Cheap adb operations go straight to
+  the ADB server's smart socket (no `adb` process), complex transfers still use the binary, JSON
+  output with `--json`, and behaviour that polls for state instead of sleeping.
 - `scripts/phone.sh` — the original bash implementation. Fallback when `cargo` is unavailable, and
   a readable reference for the raw adb commands.
 
@@ -62,7 +62,8 @@ ABI, and boot state; `doctor` shows host/SDK readiness.
    exists. Add `--with-arm64` on x86_64 to also install and verify the Play image's ARM bridge.
    Without Rust, `scripts/statica` downloads a prebuilt release instead of building.
 2. **Boot the phone.** `statica up` creates an AVD named `statica-api<API>-<image>-<abi>` on demand,
-   fixes its GPU config, launches it headless, waits for `sys.boot_completed`, wakes and unlocks the
+   fixes its GPU config (`--gpu auto` picks a usable `/dev/dri/renderD*` or falls back to
+   SwiftShader), launches it headless, waits for `sys.boot_completed`, wakes and unlocks the
    screen, disables animations, suppresses crash dialogs, and checks that the framebuffer is
    actually rendering. It prints the serial. Keep the device up for the session: cold boots are the
    slow part.
@@ -163,7 +164,9 @@ crash blocks, UI tree, screenshot and `summary.txt`.
 | `simpleperf <pkg> [--seconds N]` / `strace <pkg> [--seconds N]` | Native CPU profile / syscall trace |
 | `smoke --apk F [--apk F2] [--split-dir D] [--pkg P] [--out D] [--dwell S] [--launch-timeout S] [--ui-timeout S] [--action CMD]... [--aot]` | Evidence gate; `--json` returns `pass`, install/launch errors and the report path |
 | `bugreport <pkg> [--out DIR] [--timeout S]` | One-shot bundle: device props, focused window, gfxinfo, meminfo, filtered logcat, crashes, UI tree, screenshot, `summary.txt` |
-| `bench [--iterations N]` | Latency of adb operations on this host |
+| `batch [FILE\|-] [--continue] [--timeout S]` | Run `tap`, `swipe`, `key`, `sleep MS`, `shot PATH` lines over one persistent shell; stop at the first failure unless `--continue` |
+| `bench [--iterations N]` | Native-TCP vs `adb` subprocess latency, side by side |
+| `gpu-bench` | Which backend `--gpu auto` picks plus `/dev/dri`, Vulkan ICD and EGL probes; does not render |
 
 Every command accepts `--json` for machine-readable output, and `--port N` / `--serial S` to pick a
 device. Environment overrides: `ANDROID_HOME` (SDK root, default `$HOME/.statica/sdk`),
@@ -211,6 +214,11 @@ API 35 `default` x86_64 guest (median of 3–5 runs, wall clock, `bash scripts/p
 The remaining time is the guest doing the work (uiautomator dump ~7 s, screencap ~5.7 s under TCG).
 An 80% overall speed-up is not achievable without hardware virtualisation or snapshots; treat any
 claim of one as false for this environment. `statica bench` reproduces these numbers per host.
+
+Host-side transport is no longer the bottleneck. On a loopback ADB stub (fake device output),
+`devices`, `props`, `getprop` and a `screencap` request took 0.2–0.3 ms through the smart socket
+versus 20.3–20.4 ms through an `adb` subprocess; those are transport numbers, not guest latency.
+`docs/RUST_ARCHITECTURE.md` records the measurement and the limits of what Rust can fix.
 
 ## Constraints on a CPU-only host
 

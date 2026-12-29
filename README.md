@@ -13,7 +13,7 @@ the original bash implementation (fallback, and a readable reference for the raw
 
 | Command | Purpose |
 | --- | --- |
-| `statica up` | Boot or reuse a headless device; `--image`, `--device`, `--gpu auto\|swiftshader_indirect\|angle_indirect\|host\|guest\|off`, `--audio`, `--camera-*`, `--storage`, `--memory`, `--cores`, `--writable-system`, `--bluetooth`, `--fast`; `--gpu auto` uses the host GPU only when `/dev/dri/renderD128` is usable and logs why it fell back |
+| `statica up` | Boot or reuse a headless device; `--image`, `--device`, `--gpu auto\|swiftshader_indirect\|angle_indirect\|host\|guest\|off\|custom-icd:JSON`, `--audio`, `--camera-*`, `--storage`, `--memory`, `--cores`, `--writable-system`, `--bluetooth`, `--fast`; `--gpu auto` uses the host GPU only when a `/dev/dri/renderD*` node is readable and writable, and logs why it fell back |
 | `statica snapshot list\|save\|load\|delete [NAME]` | Quick-boot snapshots; `down --save` saves one before stopping |
 | `statica connect HOST[:PORT]` | Attach a physical arm64 phone or Redroid/Waydroid container; use its serial with `--serial` |
 | `statica redroid up\|down\|status\|check` | Persistent Redroid container (x86_64 or arm64); `--name`, `--gpu`, `--width/--height/--dpi/--fps`; data under `~/.statica/redroid/<name>/data`; `check` prints the exact install command for each missing prerequisite, and `check --with-bridge` asserts that a local x86_64 image actually ships libndk/libhoudini (statica never pulls images) |
@@ -28,6 +28,7 @@ the original bash implementation (fallback, and a readable reference for the raw
 | `statica display` | Framebuffer size and whether it is actually rendering |
 | `statica ui` / `tap-text` / `wait-text` | Nested accessibility tree (all attributes), tap by label, wait for text |
 | `statica tap/swipe/text/key` / `gesture` | Coordinates, keys, long-press/double-tap/drag/scroll/pinch; `sendevent` replays raw multi-touch |
+| `statica batch [FILE\|-] [--continue] [--timeout S]` | Newline-delimited `tap`, `swipe`, `key`, `sleep MS`, `shot PATH` actions over one persistent `shell:` connection; stops at the first failure unless `--continue` |
 | `statica keymap FILE --press KEY` | BlueStacks-style keyboard-to-touch bindings (`tap`, `longpress`, `swipe`, `key`, `text`); coordinates accept `%` of the current display |
 | `statica logs [--crash] [--pkg P] [--follow] [--level E] [--tag T] [--since T]` | logcat snapshots or a live filtered stream |
 | `statica shell -t` / `shell --session NAME CMD` / `run-bin F` | Interactive PTY / persistent shell (cwd, exported env and background jobs survive separate calls) / execute a pushed native binary; `shell` accepts `--cwd`, repeatable `--env K=V`, `--session ... --timeout S`, and `--session ... --reset` to restart a wedged session; `--json` gives session runs structured `stdout`, `stderr`, `exit` and `duration_ms` instead of merged output; `run-bin` checks ELF ABI and `--json` captures output |
@@ -47,6 +48,7 @@ the original bash implementation (fallback, and a readable reference for the raw
 | `statica health` / `record` / `geo` / `net` | Battery, memory, disk / screen recording / GPS / network shaping |
 | `statica smoke --apk F [--apk F2] [--split-dir D] [--aot]` | Full gate: install → launch → screenshot → UI → logcat; `--json` returns `pass`, errors and the report path |
 | `statica bugreport <pkg> [--out DIR] [--timeout S]` | One command for the usual evidence bundle: `device.txt`, `focused_window.txt`, `gfxinfo.txt`, `meminfo.txt`, filtered `logcat.txt`, `crashes.txt`, `ui.txt`, `screenshot.png`, `summary.txt` |
+| `statica bench [--iterations N]` / `gpu-bench` | Side-by-side native-TCP vs `adb` subprocess latency / which GPU backend `auto` picks and what the host exposes (`/dev/dri`, Vulkan ICDs, EGL) |
 | `statica down [--all]` | Stop the device(s) |
 
 `smoke` exits non-zero when install or launch fails, the process dies, a `FATAL EXCEPTION`/`ANR`
@@ -54,11 +56,14 @@ block mentions the package, zero frames rendered, or the framebuffer is uniform,
 `report.md`, `screenshot.png`, `ui.txt`, `logcat.txt`, and `crashes.txt` as evidence. Every command
 accepts `--json`.
 
-Two agent-facing details are deliberate: `status` and `doctor` report arm64 capability as
-`native`, `translated` (libndk/libhoudini) or `unsupported` from one bounded `getprop`
-round-trip, and `doctor` also prints which GPU `--gpu auto` would pick on this host. Persistent
-session runs separate stdout and stderr; a timed-out command restarts the session and says so
-instead of leaving the shell wedged mid-command.
+Three agent-facing details are deliberate: cheap adb operations (`get-state`, `devices`,
+`getprop`, `pidof`, `pm path`, `props`, screenshots, `batch`) go through the ADB server's
+smart-socket protocol instead of spawning a process, with transparent fallback to the `adb`
+binary; `status` and `doctor` report arm64 capability as `native`, `translated`
+(libndk/libhoudini) or `unsupported` from one bounded `getprop` round-trip; and `doctor` /
+`gpu-bench` print which GPU `--gpu auto` would pick and why. Persistent session runs separate
+stdout and stderr; a timed-out command restarts the session and says so instead of leaving the
+shell wedged mid-command. Architecture and honest limits: `docs/RUST_ARCHITECTURE.md`.
 
 ## Requirements
 
@@ -213,10 +218,18 @@ partition warm, and running one device at a time. New levers for speed:
   filesystem allows it; measured 226 s warm vs 559 s cold. If the snapshot loads black (SwiftShader),
   `up` falls back to a cold boot and removes the snapshot rather than showing a black screen.
 - `statica logs --engine` and console **FPS** caps target the exact engine lines and cap rendering.
-- `statica up --gpu auto` picks the host GPU only when `/dev/dri/renderD128` is readable and
-  writable, and logs the fallback reason; `statica install --aot` compiles a large debug APK so
-  the first launch skips interpreter warm-up (the usual TCG ANR), and `doctor` states the same
-  trade-off instead of pretending startup is fast without KVM.
+- Native ADB transport removes host-side process overhead: on a loopback stub, `devices`,
+  `props`, `getprop` and a `screencap` request measured 0.2–0.3 ms over TCP versus
+  20.3–20.4 ms through an `adb` subprocess. That is transport only; guest-side work is still
+  TCG/SwiftShader. `statica bench` reports both side by side, and `docs/RUST_ARCHITECTURE.md`
+  explains the measurement.
+- `statica batch` sends a whole tap/swipe/key/sleep sequence over one persistent shell, so a
+  10-step UI flow costs one shell instead of ten CLI invocations.
+- `statica up --gpu auto` picks the host GPU only when a `/dev/dri/renderD*` node is readable
+  and writable, and logs the fallback reason; `--gpu custom-icd:JSON` is the hook for a custom
+  Vulkan ICD (the renderer boundary is in `src/gpu.rs`). `statica install --aot` compiles a large
+  debug APK so the first launch skips interpreter warm-up (the usual TCG ANR), and `doctor`
+  states the same trade-off instead of pretending startup is fast without KVM.
 
 A "500ms boot" needs KVM or cloud hardware — on this host it is **not physically reachable**, and
 that is stated plainly rather than faked.
@@ -305,6 +318,7 @@ tests/make-fixtures.sh          # builds hello/crash/arm64 APKs for a device sel
 references/android-emulator.md  # flags, AVD tuning, adb recipes
 references/troubleshooting.md   # failure modes and fixes
 references/other-phone-os.md    # postmarketOS, Ubuntu Touch, Android-x86 notes
+docs/RUST_ARCHITECTURE.md       # adb_proto / batch / gpu boundary, honest limits and measurements
 ```
 
 ## License
