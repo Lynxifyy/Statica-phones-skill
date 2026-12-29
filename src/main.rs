@@ -1,3 +1,5 @@
+mod gpu;
+mod adb_proto;
 mod adb;
 mod avd;
 mod cmd;
@@ -62,7 +64,7 @@ DEVICE
   snapshot list|save|load|delete [NAME]   quick-boot snapshots (ext4 AVD home)
   up [--api N] [--image default|aosp_atd|google_atd|google_apis|google_apis_playstore]
      [--abi x86_64|arm64-v8a] (default: host arch + image: arm64/arm64-v8a/google_apis, x86_64/default)
-     [--device PROFILE] [--gpu auto|swiftshader_indirect|angle_indirect|host|guest|off] [--audio]
+     [--device PROFILE] [--gpu auto|swiftshader_indirect|angle_indirect|host|guest|off|custom-icd:JSON] [--audio]
      [--camera-back none|emulated|webcam0] [--camera-front ...] [--storage MB]
      [--writable-system] [--bluetooth] [--port P] [--memory MB] [--cores N] [--timeout S]
      [--snapshot|--fast] [--wipe]
@@ -156,7 +158,11 @@ EVIDENCE
   bugreport <pkg> [--out DIR] [--timeout S]
                                 one-shot evidence bundle: device, focus, gfxinfo,
                                 meminfo, logcat, crashes, ui tree, screenshot
-  bench [--iterations N]
+  batch [FILE|-] [--continue] [--timeout S]
+                                run tap/swipe/key/sleep/shot lines as one persistent
+                                shell session (stdin when FILE is omitted or -)
+  bench [--iterations N]        compare native TCP and subprocess adb latency
+  gpu-bench                     report the --gpu auto backend and probe host DRM/Vulkan/EGL
 
 DEVICE CONTROL
   geo LAT LON | net [proxy HOST:PORT|off|status | delay/speed/status ...]
@@ -259,7 +265,7 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
                     device: take_value(&mut args, "--device")
                         .unwrap_or_else(|| avd::DEFAULT_DEVICE.to_string()),
                     gpu: take_value(&mut args, "--gpu")
-                        .unwrap_or_else(|| avd::DEFAULT_GPU.to_string()),
+                        .unwrap_or_else(|| gpu::DEFAULT_GPU.to_string()),
                     audio: take_flag(&mut args, "--audio"),
                     camera_back: take_value(&mut args, "--camera-back")
                         .unwrap_or_else(|| "none".to_string()),
@@ -313,7 +319,7 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
                 device: take_value(&mut args, "--device")
                     .unwrap_or_else(|| avd::DEFAULT_DEVICE.to_string()),
                 gpu: take_value(&mut args, "--gpu")
-                    .unwrap_or_else(|| avd::DEFAULT_GPU.to_string()),
+                    .unwrap_or_else(|| gpu::DEFAULT_GPU.to_string()),
                 audio: take_flag(&mut args, "--audio"),
                 camera_back: take_value(&mut args, "--camera-back")
                     .unwrap_or_else(|| "none".to_string()),
@@ -601,6 +607,16 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             let out = out.unwrap_or_else(|| format!("statica-bugreport-{pkg}"));
             cmd::bugreport(ctx, pkg, &PathBuf::from(out), timeout)
         }
+        "batch" => {
+            let keep_going = take_flag(&mut args, "--continue");
+            let timeout = take_value(&mut args, "--timeout")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(180);
+            let p = positional(&args);
+            let source = p.first().map(PathBuf::from);
+            cmd::batch(ctx, source.as_deref(), keep_going, timeout)
+        }
+        "gpu-bench" => cmd::gpu_bench(ctx),
         "health" => cmd::health(ctx),
         "display" => {
             let adb = ctx.adb()?;

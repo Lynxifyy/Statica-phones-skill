@@ -3,7 +3,16 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::adb_proto::{self, ProtoError};
 use crate::util;
+
+/// Batched property probe used by `props`; keep in sync with `Props::parse`.
+pub const PROPS_CMD: &str = "echo R=$(getprop ro.build.version.release); \
+     echo S=$(getprop ro.build.version.sdk); \
+     echo A=$(getprop ro.product.cpu.abi); \
+     echo L=$(getprop ro.product.cpu.abilist); \
+     echo B=$(getprop ro.dalvik.vm.native.bridge); \
+     echo C=$(getprop sys.boot_completed)";
 
 #[derive(Clone)]
 pub struct Adb {
@@ -128,11 +137,7 @@ impl Adb {
             "emu" => Duration::from_secs(120),
             "shell" => {
                 let sub = args.get(1..).map(|a| a.join(" ")).unwrap_or_default();
-                let sub = sub.trim_start();
-                let liveness = sub.starts_with("getprop")
-                    || sub.starts_with("pidof")
-                    || sub.starts_with("pm path");
-                if liveness {
+                if native_shell_eligible(&sub) {
                     Duration::from_secs(30)
                 } else if joined.contains("screencap") || joined.contains("uiautomator") {
                     Duration::from_secs(120)
@@ -145,11 +150,59 @@ impl Adb {
     }
 
     pub fn output(&self, args: &[&str]) -> Result<Output, String> {
-        let timeout = std::env::var("STATICA_ADB_TIMEOUT")
+        let timeout = Self::timeout_for(args);
+        if let Some(native) = self.native_request(args) {
+            match native {
+                Ok(bytes) => return Ok(ok_output(bytes)),
+                // A server we cannot reach or that speaks the wrong protocol
+                // is exactly what the binary fallback is for.
+                Err(e) if e.should_fallback() => {}
+                Err(e)
+                    if matches!(e, ProtoError::Service(_))
+                        && args.first() == Some(&"exec-out") => {}
+                Err(e) => return Err(format!("adb {} via tcp: {e}", args.join(" "))),
+            }
+        }
+        self.output_subprocess_timeout(args, timeout)
+    }
+
+    /// Always spawn the `adb` binary. Used as the fallback and by `bench` so
+    /// both transports can be measured under identical framing.
+    pub fn output_subprocess(&self, args: &[&str]) -> Result<Output, String> {
+        let timeout = Self::timeout_for(args);
+        self.output_subprocess_timeout(args, timeout)
+    }
+
+    fn timeout_for(args: &[&str]) -> Duration {
+        std::env::var("STATICA_ADB_TIMEOUT")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .map(Duration::from_secs)
-            .unwrap_or_else(|| Self::default_timeout(args));
+            .unwrap_or_else(|| Self::default_timeout(args))
+    }
+
+    /// Services safe to run through the smart socket. Installs, pushes,
+    /// pulls, logcat streams and PTYs stay on the binary.
+    fn native_request(&self, args: &[&str]) -> Option<Result<Vec<u8>, ProtoError>> {
+        if std::env::var("STATICA_NO_TCP").ok().as_deref() == Some("1") {
+            return None;
+        }
+        let timeout = Self::timeout_for(args);
+        match args {
+            ["get-state"] => Some(
+                adb_proto::get_state(&self.serial, timeout).map(String::into_bytes),
+            ),
+            ["shell", cmd] if native_shell_eligible(cmd) => {
+                Some(adb_proto::shell(&self.serial, cmd, timeout))
+            }
+            ["exec-out", rest @ ..] if !rest.is_empty() => {
+                Some(adb_proto::exec(&self.serial, &rest.join(" "), timeout))
+            }
+            _ => None,
+        }
+    }
+
+    fn output_subprocess_timeout(&self, args: &[&str], timeout: Duration) -> Result<Output, String> {
         let mut c = self.base();
         c.args(args)
             .stdin(Stdio::null())
@@ -217,6 +270,32 @@ impl Adb {
 
     pub fn sh(&self, cmd: &str) -> Result<String, String> {
         self.out(&["shell", cmd])
+    }
+
+    /// Run a multi-line shell script in one `shell:` invocation (one process
+    /// on the fallback path) and return its exit status and merged output.
+    pub fn shell_script(
+        &self,
+        script: &str,
+        timeout: Duration,
+    ) -> Result<(i32, String), String> {
+        let marker = "__STATICA_BATCH_DONE__:";
+        let body = format!("{script}\nprintf '\\n{marker}%s\\n' \"$?\"\n");
+        let cmd = format!("sh -c {}", sh_single_quote(&body));
+        let bytes = if std::env::var("STATICA_NO_TCP").ok().as_deref() != Some("1") {
+            match adb_proto::shell(&self.serial, &cmd, timeout) {
+                Ok(b) => b,
+                Err(e) if e.should_fallback() => {
+                    self.output_subprocess_timeout(&["shell", &cmd], timeout)?
+                        .stdout
+                }
+                Err(e) => return Err(format!("adb shell script via tcp: {e}")),
+            }
+        } else {
+            self.output_subprocess_timeout(&["shell", &cmd], timeout)?
+                .stdout
+        };
+        Ok(parse_script_reply(&String::from_utf8_lossy(&bytes)))
     }
 
     pub fn sh_try(&self, cmd: &str) -> Option<String> {
@@ -343,17 +422,7 @@ impl Adb {
     /// All key props in one adb round-trip instead of six. Values are labelled
     /// so an empty property cannot shift the fields that follow it.
     pub fn props(&self) -> Props {
-        let raw = self
-            .sh_try(
-                "echo R=$(getprop ro.build.version.release); \
-                 echo S=$(getprop ro.build.version.sdk); \
-                 echo A=$(getprop ro.product.cpu.abi); \
-                 echo L=$(getprop ro.product.cpu.abilist); \
-                 echo B=$(getprop ro.dalvik.vm.native.bridge); \
-                 echo C=$(getprop sys.boot_completed)",
-            )
-            .unwrap_or_default();
-        Props::parse(&raw)
+        Props::parse(&self.sh_try(PROPS_CMD).unwrap_or_default())
     }
 }
 
@@ -410,17 +479,43 @@ pub fn arm64_mode(abi: &str, abilist: &str, native_bridge: &str) -> &'static str
     }
 }
 
-pub fn devices() -> Vec<DeviceInfo> {
-    let path = adb_path();
-    let out = match Command::new(&path)
-        .arg("devices")
-        .stdin(Stdio::null())
-        .output()
-    {
-        Ok(o) => o,
-        Err(_) => return Vec::new(),
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
+/// Shell commands cheap enough to run without spawning `adb`.
+fn sh_single_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn parse_script_reply(text: &str) -> (i32, String) {
+    let marker = "__STATICA_BATCH_DONE__:";
+    match text.rfind(marker) {
+        Some(pos) => {
+            let after = &text[pos + marker.len()..];
+            let code = after
+                .lines()
+                .next()
+                .unwrap_or("1")
+                .trim()
+                .parse::<i32>()
+                .unwrap_or(1);
+            (
+                code,
+                text[..pos]
+                    .trim_end_matches(['\n', '\r'])
+                    .to_string(),
+            )
+        }
+        None => (1, text.trim_end_matches(['\n', '\r']).to_string()),
+    }
+}
+
+fn native_shell_eligible(cmd: &str) -> bool {
+    let cmd = cmd.trim_start();
+    cmd.starts_with("getprop")
+        || cmd.starts_with("pidof ")
+        || cmd.starts_with("pm path ")
+        || cmd.starts_with("echo R=$(getprop")
+}
+
+fn parse_device_list(text: &str) -> Vec<DeviceInfo> {
     text.lines()
         .skip(1)
         .filter(|l| !l.trim().is_empty())
@@ -431,6 +526,37 @@ pub fn devices() -> Vec<DeviceInfo> {
             Some(DeviceInfo { serial, state })
         })
         .collect()
+}
+
+#[cfg(unix)]
+fn ok_output(stdout: Vec<u8>) -> Output {
+    use std::os::unix::process::ExitStatusExt;
+    Output {
+        status: std::process::ExitStatus::from_raw(0),
+        stdout,
+        stderr: Vec::new(),
+    }
+}
+
+pub fn devices() -> Vec<DeviceInfo> {
+    if std::env::var("STATICA_NO_TCP").ok().as_deref() != Some("1") {
+        if let Ok(text) = adb_proto::host_devices(Duration::from_secs(5)) {
+            let devices = parse_device_list(&text);
+            if !devices.is_empty() || text.contains("attached") {
+                return devices;
+            }
+        }
+    }
+    let path = adb_path();
+    let out = match Command::new(&path)
+        .arg("devices")
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
+    parse_device_list(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// Start the adb server once so the first real command does not pay for it.
@@ -505,6 +631,66 @@ mod tests {
         assert_eq!(p.abilist, "x86_64,arm64-v8a");
         assert_eq!(p.native_bridge, "libndk_translation.so");
         assert_eq!(p.boot_completed, "1");
+    }
+
+    #[test]
+    fn script_reply_quotes_and_parses_exit_status() {
+        assert_eq!(sh_single_quote("echo it's fine"), "'echo it'\\''s fine'");
+        assert_eq!(
+            parse_script_reply("noise\n__STATICA_BATCH_DONE__:0\n"),
+            (0, "noise".to_string())
+        );
+        assert_eq!(
+            parse_script_reply("boom\n__STATICA_BATCH_DONE__:7\n"),
+            (7, "boom".to_string())
+        );
+        assert_eq!(parse_script_reply("no marker").0, 1);
+    }
+
+    #[test]
+    fn only_cheap_shell_probes_use_the_socket() {
+        for cmd in [
+            "getprop sys.boot_completed",
+            "pidof com.example.app",
+            "pm path com.example.app",
+            PROPS_CMD,
+        ] {
+            assert!(native_shell_eligible(cmd), "{cmd}");
+        }
+        for cmd in [
+            "dumpsys window",
+            "am start -n a/b",
+            "uiautomator dump /sdcard/x.xml",
+            "logcat -d",
+        ] {
+            assert!(!native_shell_eligible(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn device_list_parses_states_and_ignores_the_header() {
+        let rows = parse_device_list(
+            "List of devices attached\nemulator-5554\tdevice\n192.168.1.9:5555\toffline\n",
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].serial, "emulator-5554");
+        assert_eq!(rows[0].state, "device");
+        assert_eq!(rows[1].state, "offline");
+    }
+
+    #[test]
+    fn closed_socket_falls_back_to_the_binary() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        std::env::set_var("ADB_SERVER_SOCKET", format!("tcp:127.0.0.1:{port}"));
+        let adb = Adb {
+            serial: "emulator-5554".into(),
+            path: PathBuf::from("/bin/true"),
+        };
+        let out = adb.output(&["get-state"]);
+        std::env::remove_var("ADB_SERVER_SOCKET");
+        assert!(out.is_ok(), "{out:?}");
     }
 
     #[test]

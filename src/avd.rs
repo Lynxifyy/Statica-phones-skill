@@ -11,7 +11,6 @@ pub const DEFAULT_IMAGE: &str = "default";
 pub const DEFAULT_ABI: &str = "x86_64";
 pub const DEFAULT_PORT: u16 = 5554;
 pub const DEFAULT_DEVICE: &str = "pixel_6";
-pub const DEFAULT_GPU: &str = "swiftshader_indirect";
 pub const SNAPSHOT_NAME: &str = "statica";
 
 /// System-image tags worth offering in help text. `default` is AOSP; the
@@ -71,61 +70,6 @@ pub fn default_image() -> &'static str {
     default_image_for(host_abi())
 }
 
-pub const GPU_MODES: &[&str] = &[
-    "swiftshader_indirect",
-    "angle_indirect",
-    "host",
-    "guest",
-    "off",
-];
-
-/// Sentinel accepted by `--gpu`: resolved against the host before launch.
-pub const GPU_AUTO: &str = "auto";
-
-/// All `--gpu` values, including the `auto` sentinel.
-pub fn gpu_choices() -> Vec<&'static str> {
-    let mut out = vec![GPU_AUTO];
-    out.extend_from_slice(GPU_MODES);
-    out
-}
-
-pub fn gpu_valid(mode: &str) -> bool {
-    mode == GPU_AUTO || GPU_MODES.contains(&mode)
-}
-
-fn render_node_usable() -> bool {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/dri/renderD128")
-        .is_ok()
-}
-
-/// Pure decision so `doctor` and tests agree with `up`.
-fn gpu_plan(dri: bool) -> (&'static str, &'static str) {
-    if dri {
-        (
-            "host",
-            "auto: /dev/dri/renderD128 is readable/writable, using the host GPU",
-        )
-    } else {
-        (
-            "swiftshader_indirect",
-            "auto: no usable /dev/dri/renderD128, using software rendering",
-        )
-    }
-}
-
-/// Resolve `--gpu` to a concrete mode plus a one-line reason for logs/JSON.
-pub fn resolve_gpu(requested: &str) -> (String, String) {
-    if requested == GPU_AUTO {
-        let (mode, reason) = gpu_plan(render_node_usable());
-        (mode.to_string(), reason.to_string())
-    } else {
-        (requested.to_string(), "explicit".to_string())
-    }
-}
-
 pub struct Guest {
     pub api: u32,
     pub image: String,
@@ -142,6 +86,8 @@ pub struct Guest {
     pub audio: bool,
     pub camera_back: String,
     pub camera_front: String,
+    /// Extra environment for the emulator (`VK_ICD_FILENAMES` for custom ICDs).
+    pub gpu_env: Vec<(String, String)>,
     pub storage_mb: Option<u32>,
     pub writable_system: bool,
     /// RAM and vCPU count written into config.ini and passed to the emulator.
@@ -160,7 +106,8 @@ impl Guest {
             translation: false,
             port: port.unwrap_or(DEFAULT_PORT),
             device: DEFAULT_DEVICE.to_string(),
-            gpu: DEFAULT_GPU.to_string(),
+            gpu: crate::gpu::DEFAULT_GPU.to_string(),
+            gpu_env: Vec::new(),
             audio: false,
             camera_back: "none".to_string(),
             camera_front: "none".to_string(),
@@ -626,6 +573,9 @@ pub fn launch(
     if accel() == "off" {
         c.env("ANDROID_I_WANT_MY_TCG", "yes");
     }
+    for (key, value) in &g.gpu_env {
+        c.env(key, value);
+    }
     c.env("ANDROID_HOME", util::sdk_root())
         .env("ANDROID_SDK_ROOT", util::sdk_root())
         .env("ANDROID_AVD_HOME", avd_home())
@@ -783,23 +733,8 @@ mod tests {
     fn defaults_are_valid_options() {
         assert!(ABIS.contains(&DEFAULT_ABI));
         assert!(ABIS.contains(&default_abi()));
-        assert!(GPU_MODES.contains(&DEFAULT_GPU));
         assert!(CAMERA_MODES.contains(&"none"));
         assert!(IMAGE_PRESETS.contains(&default_image()));
-        assert!(gpu_valid(GPU_AUTO));
-        assert!(gpu_choices().contains(&GPU_AUTO));
-    }
-
-    #[test]
-    fn gpu_auto_prefers_host_only_with_a_usable_render_node() {
-        let (mode, why) = gpu_plan(true);
-        assert_eq!(mode, "host");
-        assert!(why.contains("renderD128"), "{why}");
-        let (mode, why) = gpu_plan(false);
-        assert_eq!(mode, "swiftshader_indirect");
-        assert!(why.contains("software"), "{why}");
-        assert_eq!(resolve_gpu("guest").0, "guest");
-        assert_eq!(resolve_gpu("guest").1, "explicit");
     }
 
     #[test]

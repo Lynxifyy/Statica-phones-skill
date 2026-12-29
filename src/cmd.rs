@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::adb::{self, Adb};
 use crate::avd::{self, Guest};
+use crate::gpu;
 use crate::ui;
 use crate::util::{self, jstr, log};
 
@@ -56,8 +57,9 @@ pub struct UpOpts {
 pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
     let mut g = Guest::new(o.api, o.image.clone(), o.abi.clone(), o.port);
     g.device = o.device.clone();
-    let (gpu_mode, gpu_reason) = avd::resolve_gpu(&o.gpu);
-    g.gpu = gpu_mode.clone();
+    let gpu_plan = gpu::resolve(&o.gpu)?;
+    g.gpu = gpu_plan.emulator.clone();
+    g.gpu_env = gpu_plan.env.clone();
     g.audio = o.audio;
     g.camera_back = o.camera_back.clone();
     g.camera_front = o.camera_front.clone();
@@ -66,15 +68,12 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
     g.memory_mb = o.memory;
     g.cores = o.cores;
 
-    if !avd::gpu_valid(&o.gpu) {
-        return Err(format!(
-            "unknown --gpu {:?}; choose one of {}",
-            o.gpu,
-            avd::gpu_choices().join(", ")
+    if o.gpu == gpu::GPU_AUTO {
+        log(&format!(
+            "gpu auto: {} ({})",
+            gpu_plan.backend.name(),
+            gpu_plan.reason
         ));
-    }
-    if o.gpu == avd::GPU_AUTO {
-        log(&format!("gpu auto: {gpu_mode} ({gpu_reason})"));
     }
     if !avd::CAMERA_MODES.contains(&g.camera_back.as_str()) {
         return Err(format!(
@@ -137,13 +136,14 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
             ctx.emit(
                 &g.serial(),
                 &format!(
-                    "{{\"serial\":{},\"booted\":true,\"reused\":true,\"abi\":{},\"requested_abi\":{},\"translation\":{},\"gpu\":{},\"gpu_reason\":{}}}",
+                    "{{\"serial\":{},\"booted\":true,\"reused\":true,\"abi\":{},\"requested_abi\":{},\"translation\":{},\"gpu\":{},\"gpu_backend\":{},\"gpu_reason\":{}}}",
                     jstr(&g.serial()),
                     jstr(&g.abi),
                     jstr(&g.requested_abi),
                     g.translation,
                     jstr(&g.gpu),
-                    jstr(&gpu_reason)
+                    jstr(gpu_plan.backend.name()),
+                    jstr(&gpu_plan.reason)
                 ),
             );
             return Ok(());
@@ -155,13 +155,14 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
             ctx.emit(
                 &g.serial(),
                 &format!(
-                    "{{\"serial\":{},\"booted\":true,\"reused\":true,\"abi\":{},\"requested_abi\":{},\"translation\":{},\"gpu\":{},\"gpu_reason\":{}}}",
+                    "{{\"serial\":{},\"booted\":true,\"reused\":true,\"abi\":{},\"requested_abi\":{},\"translation\":{},\"gpu\":{},\"gpu_backend\":{},\"gpu_reason\":{}}}",
                     jstr(&g.serial()),
                     jstr(&g.abi),
                     jstr(&g.requested_abi),
                     g.translation,
                     jstr(&g.gpu),
-                    jstr(&gpu_reason)
+                    jstr(gpu_plan.backend.name()),
+                    jstr(&gpu_plan.reason)
                 ),
             );
             return Ok(());
@@ -247,7 +248,7 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
     ctx.emit(
         &g.serial(),
         &format!(
-            "{{\"serial\":{},\"booted\":true,\"reused\":false,\"boot_seconds\":{},\"wall_seconds\":{},\"android\":{},\"sdk\":{},\"abi\":{},\"requested_abi\":{},\"translation\":{},\"arm64\":{},\"native_bridge\":{},\"abilist\":{},\"snapshot\":{},\"display_live\":{},\"gpu\":{},\"gpu_reason\":{},\"accel\":{}}}",
+            "{{\"serial\":{},\"booted\":true,\"reused\":false,\"boot_seconds\":{},\"wall_seconds\":{},\"android\":{},\"sdk\":{},\"abi\":{},\"requested_abi\":{},\"translation\":{},\"arm64\":{},\"native_bridge\":{},\"abilist\":{},\"snapshot\":{},\"display_live\":{},\"gpu\":{},\"gpu_backend\":{},\"gpu_reason\":{},\"accel\":{}}}",
             jstr(&g.serial()),
             secs,
             started.elapsed().as_secs(),
@@ -262,7 +263,8 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
             snapshot_ready,
             display.as_ref().map(|d| d.live()).unwrap_or(false),
             jstr(&g.gpu),
-            jstr(&gpu_reason),
+            jstr(gpu_plan.backend.name()),
+            jstr(&gpu_plan.reason),
             jstr(avd::accel())
         ),
     );
@@ -950,8 +952,372 @@ pub fn force_stop(ctx: &Ctx, pkg: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn shot(ctx: &Ctx, out: &Path) -> Result<(), String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchAction {
+    Tap(i32, i32),
+    Swipe(i32, i32, i32, i32, Option<u64>),
+    Key(String),
+    Sleep(u64),
+    Shot(PathBuf),
+}
+
+impl BatchAction {
+    fn shell_line(&self) -> Option<String> {
+        match self {
+            BatchAction::Tap(x, y) => Some(format!("input tap {x} {y}")),
+            BatchAction::Swipe(x1, y1, x2, y2, ms) => Some(match ms {
+                Some(ms) => format!("input swipe {x1} {y1} {x2} {y2} {ms}"),
+                None => format!("input swipe {x1} {y1} {x2} {y2}"),
+            }),
+            BatchAction::Key(code) => Some(format!("input keyevent {code}")),
+            BatchAction::Sleep(ms) => Some(format!(
+                "sleep {}.{:03}",
+                ms / 1000,
+                ms % 1000
+            )),
+            BatchAction::Shot(_) => None,
+        }
+    }
+}
+
+fn batch_int(tok: Option<&str>, what: &str, line: usize) -> Result<i32, String> {
+    let raw = tok.ok_or_else(|| format!("line {line}: {what} needs a numeric argument"))?;
+    let v = raw
+        .parse::<i32>()
+        .map_err(|_| format!("line {line}: {what} is not a number: {raw:?}"))?;
+    if !(0..=100_000).contains(&v) {
+        return Err(format!("line {line}: {what} {v} is outside 0..100000"));
+    }
+    Ok(v)
+}
+
+fn parse_batch_line(raw: &str, line: usize) -> Result<Option<BatchAction>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Ok(None);
+    }
+    let (verb, rest) = trimmed.split_once(char::is_whitespace).unwrap_or((trimmed, ""));
+    let rest = rest.trim();
+    match verb {
+        "tap" => {
+            let t: Vec<&str> = rest.split_whitespace().collect();
+            if t.len() != 2 {
+                return Err(format!("line {line}: tap needs X Y"));
+            }
+            Ok(Some(BatchAction::Tap(
+                batch_int(t.first().copied(), "tap x", line)?,
+                batch_int(t.get(1).copied(), "tap y", line)?,
+            )))
+        }
+        "swipe" => {
+            let t: Vec<&str> = rest.split_whitespace().collect();
+            if !(4..=5).contains(&t.len()) {
+                return Err(format!("line {line}: swipe needs X1 Y1 X2 Y2 [MS]"));
+            }
+            let ms = match t.get(4) {
+                Some(v) => Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("line {line}: swipe duration is not a number: {v:?}"))?,
+                ),
+                None => None,
+            };
+            if ms.is_some_and(|m| m > 600_000) {
+                return Err(format!("line {line}: swipe duration over 600000 ms"));
+            }
+            Ok(Some(BatchAction::Swipe(
+                batch_int(t.first().copied(), "swipe x1", line)?,
+                batch_int(t.get(1).copied(), "swipe y1", line)?,
+                batch_int(t.get(2).copied(), "swipe x2", line)?,
+                batch_int(t.get(3).copied(), "swipe y2", line)?,
+                ms,
+            )))
+        }
+        "key" => {
+            let t: Vec<&str> = rest.split_whitespace().collect();
+            if t.len() != 1 {
+                return Err(format!("line {line}: key needs one KEYCODE"));
+            }
+            let code = t[0];
+            if code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err(format!("line {line}: invalid key code {code:?}"));
+            }
+            Ok(Some(BatchAction::Key(code.to_string())))
+        }
+        "sleep" => {
+            let t: Vec<&str> = rest.split_whitespace().collect();
+            if t.len() != 1 {
+                return Err(format!("line {line}: sleep needs milliseconds"));
+            }
+            let ms = t[0]
+                .parse::<u64>()
+                .map_err(|_| format!("line {line}: sleep is not a number: {:?}", t[0]))?;
+            if ms > 600_000 {
+                return Err(format!("line {line}: sleep over 600000 ms"));
+            }
+            Ok(Some(BatchAction::Sleep(ms)))
+        }
+        "shot" => {
+            if rest.is_empty() {
+                return Err(format!("line {line}: shot needs a local path"));
+            }
+            if rest.contains('\0') {
+                return Err(format!("line {line}: shot path contains NUL"));
+            }
+            Ok(Some(BatchAction::Shot(PathBuf::from(rest))))
+        }
+        other => Err(format!(
+            "line {line}: unknown action {other:?}; use tap, swipe, key, sleep or shot"
+        )),
+    }
+}
+
+pub fn parse_batch(text: &str) -> Result<Vec<BatchAction>, String> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if let Some(action) = parse_batch_line(line, i + 1)? {
+            out.push(action);
+        }
+    }
+    Ok(out)
+}
+
+/// One remote shell invocation for a run of actions between screenshots.
+fn batch_script(actions: &[BatchAction], keep_going: bool) -> String {
+    let mut body = String::new();
+    if keep_going {
+        body.push_str("rc=0\n");
+    }
+    for action in actions {
+        let Some(line) = action.shell_line() else {
+            continue;
+        };
+        if keep_going {
+            body.push_str(&format!("{line} || rc=$?\n"));
+        } else {
+            body.push_str(&line);
+            body.push('\n');
+        }
+    }
+    if keep_going {
+        body.push_str("test $rc -eq 0");
+        body
+    } else {
+        format!("( set -e\n{body})")
+    }
+}
+
+trait BatchRunner {
+    fn shell(&mut self, script: &str) -> Result<String, String>;
+    fn shot(&mut self, path: &Path) -> Result<u64, String>;
+}
+
+#[derive(Default)]
+struct BatchReport {
+    actions: usize,
+    steps: usize,
+    failures: Vec<String>,
+    shots: Vec<(PathBuf, u64)>,
+    output: Vec<String>,
+}
+
+fn run_batch_plan(
+    actions: &[BatchAction],
+    keep_going: bool,
+    runner: &mut impl BatchRunner,
+) -> BatchReport {
+    let mut report = BatchReport {
+        actions: actions.len(),
+        ..Default::default()
+    };
+    let mut i = 0;
+    while i < actions.len() {
+        if let BatchAction::Shot(path) = &actions[i] {
+            report.steps += 1;
+            match runner.shot(path) {
+                Ok(bytes) => report.shots.push((path.clone(), bytes)),
+                Err(e) => {
+                    report.failures.push(format!("shot {}: {e}", path.display()));
+                    if !keep_going {
+                        break;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < actions.len() && !matches!(actions[i], BatchAction::Shot(_)) {
+            i += 1;
+        }
+        report.steps += 1;
+        let script = batch_script(&actions[start..i], keep_going);
+        match runner.shell(&script) {
+            Ok(out) => {
+                if !out.trim().is_empty() {
+                    report.output.push(out);
+                }
+            }
+            Err(e) => {
+                report.failures.push(e);
+                if !keep_going {
+                    break;
+                }
+            }
+        }
+    }
+    report
+}
+
+struct AdbBatch<'a> {
+    adb: &'a Adb,
+    channel: Option<crate::adb_proto::ShellChannel>,
+    timeout: Duration,
+}
+
+impl BatchRunner for AdbBatch<'_> {
+    fn shell(&mut self, script: &str) -> Result<String, String> {
+        if let Some(ch) = self.channel.as_mut() {
+            let (out, code) = ch
+                .run(script, self.timeout)
+                .map_err(|e| format!("persistent shell: {e}"))?;
+            if code == 0 {
+                Ok(out)
+            } else {
+                Err(format!(
+                    "action failed in persistent shell (exit {code}){}",
+                    if out.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", out.trim())
+                    }
+                ))
+            }
+        } else {
+            let (code, out) = self.adb.shell_script(script, self.timeout)?;
+            if code == 0 {
+                Ok(out)
+            } else {
+                Err(format!(
+                    "action failed (exit {code}){}",
+                    if out.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", out.trim())
+                    }
+                ))
+            }
+        }
+    }
+
+    fn shot(&mut self, path: &Path) -> Result<u64, String> {
+        let bytes = capture_png(self.adb)?;
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                util::ensure_dir(dir)?;
+            }
+        }
+        fs::write(path, &bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+        Ok(bytes.len() as u64)
+    }
+}
+
+pub fn batch(
+    ctx: &Ctx,
+    source: Option<&Path>,
+    keep_going: bool,
+    timeout: u64,
+) -> Result<(), String> {
+    let mut text = String::new();
+    match source {
+        Some(path) if path != Path::new("-") => {
+            text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        }
+        _ => {
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .map_err(|e| format!("read stdin: {e}"))?;
+        }
+    }
+    let actions = parse_batch(&text)?;
+    if actions.is_empty() {
+        return Err("batch has no actions".into());
+    }
     let adb = ctx.adb()?;
+    let timeout = Duration::from_secs(timeout.clamp(1, 86_400));
+    let channel = if std::env::var("STATICA_NO_TCP").ok().as_deref() == Some("1") {
+        None
+    } else {
+        match crate::adb_proto::ShellChannel::open(&ctx.serial, Duration::from_secs(3)) {
+            Ok(ch) => Some(ch),
+            Err(e) => {
+                log(&format!(
+                    "persistent shell unavailable ({e}); batching into one adb shell per screenshot segment"
+                ));
+                None
+            }
+        }
+    };
+    let started = Instant::now();
+    let mut runner = AdbBatch {
+        adb: &adb,
+        channel,
+        timeout,
+    };
+    let report = run_batch_plan(&actions, keep_going, &mut runner);
+    if let Some(ch) = runner.channel.take() {
+        ch.close();
+    }
+    let ms = started.elapsed().as_millis();
+    let exit = if report.failures.is_empty() { 0 } else { 1 };
+    let human = format!(
+        "batch: {} action(s), {} step(s), {} shot(s), exit={exit} ({} ms){}",
+        report.actions,
+        report.steps,
+        report.shots.len(),
+        ms,
+        if report.failures.is_empty() {
+            String::new()
+        } else {
+            format!("\nfailures:\n- {}", report.failures.join("\n- "))
+        }
+    );
+    let shots = report
+        .shots
+        .iter()
+        .map(|(p, n)| {
+            format!(
+                "{{\"path\":{},\"bytes\":{}}}",
+                jstr(&p.display().to_string()),
+                n
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    ctx.emit(
+        &human,
+        &format!(
+            "{{\"actions\":{},\"steps\":{},\"exit\":{},\"shots\":[{}],\"failures\":[{}],\"output\":{},\"duration_ms\":{}}}",
+            report.actions,
+            report.steps,
+            exit,
+            shots,
+            report.failures.iter().map(|f| jstr(f)).collect::<Vec<_>>().join(","),
+            jstr(&report.output.join("\n")),
+            ms
+        ),
+    );
+    if exit == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "batch failed: {} of {} step(s)",
+            report.failures.len(),
+            report.steps
+        ))
+    }
+}
+
+fn capture_png(adb: &Adb) -> Result<Vec<u8>, String> {
     let mut last = String::new();
     for attempt in 0..6 {
         if attempt == 2 {
@@ -959,22 +1325,7 @@ pub fn shot(ctx: &Ctx, out: &Path) -> Result<(), String> {
         }
         match adb.exec_out(&["exec-out", "screencap", "-p"]) {
             Ok(bytes) if bytes.len() > 1024 && bytes.starts_with(&[0x89, b'P', b'N', b'G']) => {
-                if let Some(dir) = out.parent() {
-                    if !dir.as_os_str().is_empty() {
-                        util::ensure_dir(dir)?;
-                    }
-                }
-                fs::write(out, &bytes).map_err(|e| format!("write {}: {e}", out.display()))?;
-                let bytes_len = bytes.len();
-                ctx.emit(
-                    &format!("{} ({})", out.display(), util::human_bytes(bytes_len as u64)),
-                    &format!(
-                        "{{\"file\":{},\"bytes\":{}}}",
-                        jstr(&out.display().to_string()),
-                        bytes_len
-                    ),
-                );
-                return Ok(());
+                return Ok(bytes);
             }
             Ok(bytes) => last = format!("screencap returned {} bytes", bytes.len()),
             Err(e) => last = e,
@@ -982,6 +1333,27 @@ pub fn shot(ctx: &Ctx, out: &Path) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(400));
     }
     Err(format!("screenshot failed: {last}"))
+}
+
+pub fn shot(ctx: &Ctx, out: &Path) -> Result<(), String> {
+    let adb = ctx.adb()?;
+    let bytes = capture_png(&adb)?;
+    if let Some(dir) = out.parent() {
+        if !dir.as_os_str().is_empty() {
+            util::ensure_dir(dir)?;
+        }
+    }
+    fs::write(out, &bytes).map_err(|e| format!("write {}: {e}", out.display()))?;
+    let bytes_len = bytes.len();
+    ctx.emit(
+        &format!("{} ({})", out.display(), util::human_bytes(bytes_len as u64)),
+        &format!(
+            "{{\"file\":{},\"bytes\":{}}}",
+            jstr(&out.display().to_string()),
+            bytes_len
+        ),
+    );
+    Ok(())
 }
 
 pub struct ScreenStats {
@@ -3148,7 +3520,7 @@ pub fn setup(ctx: &Ctx, fast: bool) -> Result<(), String> {
         snapshot: fast,
         wipe: false,
         device: avd::DEFAULT_DEVICE.to_string(),
-        gpu: avd::DEFAULT_GPU.to_string(),
+        gpu: gpu::DEFAULT_GPU.to_string(),
         audio: false,
         camera_back: "none".to_string(),
         camera_front: "none".to_string(),
@@ -3164,76 +3536,254 @@ pub fn setup(ctx: &Ctx, fast: bool) -> Result<(), String> {
     Ok(())
 }
 
+struct BenchRow {
+    op: &'static str,
+    transport: &'static str,
+    samples: Vec<f64>,
+    error: Option<String>,
+}
+
+impl BenchRow {
+    fn new(op: &'static str, transport: &'static str) -> Self {
+        Self {
+            op,
+            transport,
+            samples: Vec::new(),
+            error: None,
+        }
+    }
+
+    fn run(&mut self, iterations: u32, mut f: impl FnMut() -> Result<(), String>) {
+        for _ in 0..iterations {
+            let started = Instant::now();
+            match f() {
+                Ok(()) => self.samples.push(started.elapsed().as_secs_f64() * 1000.0),
+                Err(e) => {
+                    self.error.get_or_insert(e);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 pub fn bench(ctx: &Ctx, iterations: u32) -> Result<(), String> {
     if iterations == 0 {
         return Err("bench needs --iterations greater than zero".into());
     }
     let adb = ctx.adb()?;
-    let mut results: Vec<(String, Vec<f64>)> = Vec::new();
+    let (tcp_ready, tcp_note) = match crate::adb_proto::host_version(Duration::from_secs(2)) {
+        Ok(v) => (true, format!("host:version {v}")),
+        Err(e) => (false, format!("{e}")),
+    };
+    let shot_n = iterations.min(3);
+    let mut rows: Vec<BenchRow> = Vec::new();
 
-    let mut t = Vec::new();
-    for _ in 0..iterations {
-        let s = Instant::now();
-        let _ = adb::devices();
-        t.push(s.elapsed().as_secs_f64() * 1000.0);
+    for transport in ["tcp", "subprocess"] {
+        if transport == "tcp" && !tcp_ready {
+            continue;
+        }
+        let n = iterations;
+        let mut row = BenchRow::new("adb devices", transport);
+        row.run(n, || {
+            if transport == "tcp" {
+                crate::adb_proto::host_devices(Duration::from_secs(5))
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            } else {
+                adb.output_subprocess(&["devices"]).map(|_| ())
+            }
+        });
+        rows.push(row);
+
+        let mut row = BenchRow::new("props (1 round-trip)", transport);
+        row.run(n, || {
+            if transport == "tcp" {
+                crate::adb_proto::shell(&ctx.serial, adb::PROPS_CMD, Duration::from_secs(30))
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            } else {
+                adb.output_subprocess(&["shell", adb::PROPS_CMD])
+                    .map(|_| ())
+            }
+        });
+        rows.push(row);
+
+        let mut row = BenchRow::new("getprop", transport);
+        row.run(n, || {
+            if transport == "tcp" {
+                crate::adb_proto::shell(
+                    &ctx.serial,
+                    "getprop sys.boot_completed",
+                    Duration::from_secs(30),
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            } else {
+                adb.output_subprocess(&["shell", "getprop sys.boot_completed"])
+                    .map(|_| ())
+            }
+        });
+        rows.push(row);
+
+        let mut row = BenchRow::new("screencap", transport);
+        row.run(shot_n, || {
+            if transport == "tcp" {
+                crate::adb_proto::exec(&ctx.serial, "screencap -p", Duration::from_secs(120))
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            } else {
+                adb.output_subprocess(&["exec-out", "screencap", "-p"])
+                    .map(|_| ())
+            }
+        });
+        rows.push(row);
     }
-    results.push(("adb devices".into(), t));
 
-    let mut t = Vec::new();
-    for _ in 0..iterations {
-        let s = Instant::now();
-        let _ = adb.props();
-        t.push(s.elapsed().as_secs_f64() * 1000.0);
-    }
-    results.push(("props (1 round-trip)".into(), t));
-
-    let mut t = Vec::new();
-    for _ in 0..iterations {
-        let s = Instant::now();
-        let _ = adb.sh("dumpsys gfxinfo 2>/dev/null | grep 'Total frames'");
-        t.push(s.elapsed().as_secs_f64() * 1000.0);
-    }
-    results.push(("gfxinfo".into(), t));
-
-    let mut t = Vec::new();
-    for _ in 0..iterations {
-        let s = Instant::now();
-        let _ = adb.exec_out(&["exec-out", "screencap", "-p"]);
-        t.push(s.elapsed().as_secs_f64() * 1000.0);
-    }
-    results.push(("screencap".into(), t));
-
-    let mut t = Vec::new();
-    for _ in 0..iterations.min(3) {
-        let s = Instant::now();
-        let _ = ui_dump(&adb, Duration::from_secs(15));
-        t.push(s.elapsed().as_secs_f64() * 1000.0);
-    }
-    results.push(("ui dump".into(), t));
-
-    let mut human = String::from("operation                    n   min    median  mean   max\n");
+    let mut human = String::from("operation                 transport    n    min   median    mean     max  note\n");
     let mut json = Vec::new();
-    for (name, v) in &results {
-        human.push_str(&format!(
-            "{:<28} {:>3} {:>6.1} {:>7.1} {:>6.1} {:>6.1}\n",
-            name,
-            v.len(),
-            util::min_of(v),
-            util::median(v.clone()),
-            util::mean(v),
-            util::max_of(v)
-        ));
+    for row in &rows {
+        let n = row.samples.len();
+        let note = row.error.clone().unwrap_or_default();
+        if n > 0 {
+            human.push_str(&format!(
+                "{:<25} {:<11} {:>3} {:>6.1} {:>7.1} {:>7.1} {:>7.1}  {}\n",
+                row.op,
+                row.transport,
+                n,
+                util::min_of(&row.samples),
+                util::median(row.samples.clone()),
+                util::mean(&row.samples),
+                util::max_of(&row.samples),
+                note
+            ));
+        } else {
+            human.push_str(&format!(
+                "{:<25} {:<11}   0      -       -       -       -  {}\n",
+                row.op, row.transport, note
+            ));
+        }
         json.push(format!(
-            "{{\"op\":{},\"n\":{},\"min_ms\":{:.1},\"median_ms\":{:.1},\"mean_ms\":{:.1},\"max_ms\":{:.1}}}",
-            jstr(name),
-            v.len(),
-            util::min_of(v),
-            util::median(v.clone()),
-            util::mean(v),
-            util::max_of(v)
+            "{{\"op\":{},\"transport\":{},\"n\":{},\"min_ms\":{:.1},\"median_ms\":{:.1},\"mean_ms\":{:.1},\"max_ms\":{:.1},\"error\":{}}}",
+            jstr(row.op),
+            jstr(row.transport),
+            n,
+            if n > 0 { util::min_of(&row.samples) } else { 0.0 },
+            if n > 0 { util::median(row.samples.clone()) } else { 0.0 },
+            if n > 0 { util::mean(&row.samples) } else { 0.0 },
+            if n > 0 { util::max_of(&row.samples) } else { 0.0 },
+            jstr(&note)
         ));
     }
-    ctx.emit(&human, &format!("{{\"bench\":[{}]}}", json.join(",")));
+    human.push_str(&format!(
+        "\ntcp: {} ({})\n",
+        if tcp_ready { "available" } else { "unavailable" },
+        tcp_note
+    ));
+    ctx.emit(
+        &human,
+        &format!(
+            "{{\"tcp_available\":{},\"tcp_note\":{},\"bench\":[{}]}}",
+            tcp_ready,
+            jstr(&tcp_note),
+            json.join(",")
+        ),
+    );
+    Ok(())
+}
+
+/// Report the GPU backend `--gpu auto` chooses and the host graphics surface
+/// it reasons about. This is an introspection command: it does not render a
+/// frame or claim a frame rate.
+pub fn gpu_bench(ctx: &Ctx) -> Result<(), String> {
+    let plan = gpu::resolve(gpu::GPU_AUTO)?;
+    let probe = gpu::probe();
+    let list = |v: &[PathBuf]| {
+        v.iter()
+            .map(|p| jstr(&p.display().to_string()))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let env = plan
+        .env
+        .iter()
+        .map(|(k, v)| format!("{}:{}", jstr(k), jstr(v)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let human = format!(
+        "gpu auto: {} ({})\nemulator flag: -gpu {}\nenv: {}\ndri: {} exists={} render nodes=[{}] usable={}\nvulkan: VK_ICD_FILENAMES={} VK_DRIVER_FILES={} manifests=[{}] vulkaninfo={}\negl: EGL_VENDOR_LIBRARY_DIRS={} manifests=[{}] eglinfo={} glxinfo={}\nnote: filesystem/tool probe only; no frame was rendered",
+        plan.backend.name(),
+        plan.reason,
+        plan.emulator,
+        if plan.env.is_empty() {
+            "none".to_string()
+        } else {
+            plan.env
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        },
+        probe.dri_dir.display(),
+        probe.dri_exists,
+        probe
+            .render_nodes
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+        probe
+            .usable_render_node
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none".into()),
+        probe.vulkan_icd_env.as_deref().unwrap_or("unset"),
+        probe.vulkan_driver_files_env.as_deref().unwrap_or("unset"),
+        probe
+            .vulkan_icd_files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+        probe.vulkaninfo,
+        probe.egl_vendor_env.as_deref().unwrap_or("unset"),
+        probe
+            .egl_vendor_files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+        probe.eglinfo,
+        probe.glxinfo
+    );
+    ctx.emit(
+        &human,
+        &format!(
+            "{{\"backend\":{},\"emulator_gpu\":{},\"reason\":{},\"env\":{{{}}},\"dri\":{{\"dir\":{},\"exists\":{},\"render_nodes\":[{}],\"usable\":{}}},\"vulkan\":{{\"icd_env\":{},\"driver_files_env\":{},\"manifests\":[{}],\"vulkaninfo\":{}}},\"egl\":{{\"vendor_env\":{},\"manifests\":[{}],\"eglinfo\":{},\"glxinfo\":{}}},\"rendered\":false}}",
+            jstr(plan.backend.name()),
+            jstr(&plan.emulator),
+            jstr(&plan.reason),
+            env,
+            jstr(&probe.dri_dir.display().to_string()),
+            probe.dri_exists,
+            list(&probe.render_nodes),
+            jstr(
+                &probe
+                    .usable_render_node
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            ),
+            jstr(probe.vulkan_icd_env.as_deref().unwrap_or("")),
+            jstr(probe.vulkan_driver_files_env.as_deref().unwrap_or("")),
+            list(&probe.vulkan_icd_files),
+            probe.vulkaninfo,
+            jstr(probe.egl_vendor_env.as_deref().unwrap_or("")),
+            list(&probe.egl_vendor_files),
+            probe.eglinfo,
+            probe.glxinfo
+        ),
+    );
     Ok(())
 }
 
@@ -3288,7 +3838,7 @@ pub fn doctor(ctx: &Ctx) -> Result<(), String> {
             util::fs_type(&avd::avd_home()).unwrap_or_else(|| "unknown".into())
         ),
         format!("system images: {}", avd::IMAGE_PRESETS.join(", ")),
-        format!("gpu modes: {}", avd::GPU_MODES.join(", ")),
+        format!("gpu modes: {}", gpu::choices().join(", ")),
     ];
     let mut warnings = Vec::new();
     let docker = util::which("docker").is_some();
@@ -3335,8 +3885,12 @@ pub fn doctor(ctx: &Ctx) -> Result<(), String> {
             if p.native_bridge.is_empty() { "-" } else { &p.native_bridge }
         ));
     }
-    let (gpu_auto, gpu_reason) = avd::resolve_gpu(avd::GPU_AUTO);
-    lines.push(format!("gpu auto: {gpu_auto} ({gpu_reason})"));
+    let gpu_plan = gpu::resolve(gpu::GPU_AUTO)?;
+    lines.push(format!(
+        "gpu auto: {} ({})",
+        gpu_plan.backend.name(),
+        gpu_plan.reason
+    ));
     // Warn about AVDs this host's emulator cannot execute natively.
     for name in &avds {
         if let Some(abi) = avd::avd_abi(name) {
@@ -3407,8 +3961,8 @@ pub fn doctor(ctx: &Ctx) -> Result<(), String> {
             kvm,
             jstr(avd::accel()),
             cpus,
-            jstr(&gpu_auto),
-            jstr(&gpu_reason),
+            jstr(gpu_plan.backend.name()),
+            jstr(&gpu_plan.reason),
             guest_json,
             avds.iter().map(|a| jstr(a)).collect::<Vec<_>>().join(","),
             warnings.iter().map(|w| jstr(w)).collect::<Vec<_>>().join(",")
@@ -6191,5 +6745,116 @@ mod tests {
         drop(stop);
         let _ = daemon.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_parser_reads_actions_and_comments() {
+        let text = "\
+# open the menu
+tap 12 34
+swipe 1 2 3 4 250
+key KEYCODE_HOME
+sleep 1500
+shot out/frame one.png
+";
+        let actions = parse_batch(text).unwrap();
+        assert_eq!(
+            actions,
+            vec![
+                BatchAction::Tap(12, 34),
+                BatchAction::Swipe(1, 2, 3, 4, Some(250)),
+                BatchAction::Key("KEYCODE_HOME".into()),
+                BatchAction::Sleep(1500),
+                BatchAction::Shot(PathBuf::from("out/frame one.png")),
+            ]
+        );
+        assert!(parse_batch("\n# only comments\n").unwrap().is_empty());
+    }
+
+    #[test]
+    fn batch_parser_reports_the_offending_line() {
+        let err = parse_batch("tap 1 2\nbogus thing\n").unwrap_err();
+        assert!(err.starts_with("line 2:"), "{err}");
+        assert!(parse_batch("tap 1\n").unwrap_err().contains("line 1:"));
+        assert!(parse_batch("key KEY CODE\n").unwrap_err().contains("line 1:"));
+        assert!(parse_batch("shot\n").unwrap_err().contains("line 1:"));
+    }
+
+    #[test]
+    fn batch_script_is_one_shell_body_and_keeps_going_when_asked() {
+        let actions = vec![
+            BatchAction::Tap(1, 2),
+            BatchAction::Key("HOME".into()),
+            BatchAction::Sleep(250),
+        ];
+        let stop = batch_script(&actions, false);
+        assert!(stop.starts_with("( set -e\n"), "{stop}");
+        assert!(stop.contains("input tap 1 2\n"));
+        assert!(stop.contains("input keyevent HOME\n"));
+        assert!(stop.contains("sleep 0.250\n"));
+        let cont = batch_script(&actions, true);
+        assert!(cont.contains("input tap 1 2 || rc=$?\n"), "{cont}");
+        assert!(cont.ends_with("test $rc -eq 0"), "{cont}");
+    }
+
+    #[derive(Default)]
+    struct FakeBatch {
+        fail_shell_call: usize,
+        shells: Vec<String>,
+        shots: Vec<PathBuf>,
+    }
+
+    impl BatchRunner for FakeBatch {
+        fn shell(&mut self, script: &str) -> Result<String, String> {
+            self.shells.push(script.to_string());
+            if self.shells.len() == self.fail_shell_call {
+                Err(format!("segment {} failed", self.shells.len()))
+            } else {
+                Ok(String::new())
+            }
+        }
+        fn shot(&mut self, path: &Path) -> Result<u64, String> {
+            self.shots.push(path.to_path_buf());
+            Ok(128)
+        }
+    }
+
+    fn batch_fixture() -> Vec<BatchAction> {
+        vec![
+            BatchAction::Tap(1, 2),
+            BatchAction::Key("HOME".into()),
+            BatchAction::Shot(PathBuf::from("a.png")),
+            BatchAction::Swipe(1, 2, 3, 4, None),
+            BatchAction::Shot(PathBuf::from("b.png")),
+        ]
+    }
+
+    #[test]
+    fn batch_stops_after_the_failing_segment() {
+        let mut fake = FakeBatch {
+            fail_shell_call: 2,
+            ..Default::default()
+        };
+        let report = run_batch_plan(&batch_fixture(), false, &mut fake);
+        assert_eq!(fake.shells.len(), 2, "no later shell segment should run");
+        assert_eq!(fake.shots, vec![PathBuf::from("a.png")]);
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.steps, 3, "tap/key, shot a, failing swipe");
+    }
+
+    #[test]
+    fn batch_continue_runs_every_step_and_reports_failures() {
+        let mut fake = FakeBatch {
+            fail_shell_call: 2,
+            ..Default::default()
+        };
+        let report = run_batch_plan(&batch_fixture(), true, &mut fake);
+        assert_eq!(fake.shells.len(), 2);
+        assert_eq!(
+            fake.shots,
+            vec![PathBuf::from("a.png"), PathBuf::from("b.png")]
+        );
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.steps, 4);
     }
 }
