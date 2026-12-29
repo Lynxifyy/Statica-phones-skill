@@ -62,6 +62,8 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
     g.camera_front = o.camera_front.clone();
     g.storage_mb = o.storage_mb;
     g.writable_system = o.writable_system;
+    g.memory_mb = o.memory;
+    g.cores = o.cores;
 
     if !avd::GPU_MODES.contains(&g.gpu.as_str()) {
         return Err(format!(
@@ -108,6 +110,9 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
     // Apply the host's ABI plan: arm64 hosts boot arm64-v8a natively, x86_64
     // hosts serve an arm64 request through the ARM native bridge.
     avd::apply_abi_plan(&mut g)?;
+    if g.translation {
+        log("warning: arm64-v8a here is libndk_translation on x86_64, not a real arm64 phone; games, Frida, custom preloaders and prebuilt arm64 binaries may fail (use `statica redroid` or `statica connect` for native arm64)");
+    }
     let mut restart_for_translation = false;
     if let Ok(adb) = Adb::new(&g.serial()) {
         if g.translation && adb.alive() {
@@ -278,6 +283,8 @@ pub fn pool(
                 log(&format!("pool: starting port {port} ({}/{count})", i + 1));
                 up(ctx, &o)?;
                 let mut pg = Guest::new(o.api, o.image.clone(), o.abi.clone(), Some(port));
+                pg.memory_mb = o.memory;
+                pg.cores = o.cores;
                 avd::apply_abi_plan(&mut pg)?;
                 rows.push(format!("{port}\t{}\n", pg.name()));
                 let _ = fs::write(&state, rows.concat());
@@ -684,6 +691,7 @@ pub fn install(
     replace_system: bool,
     pkg_hint: Option<&str>,
     abi: Option<&str>,
+    aot: bool,
 ) -> Result<(), String> {
     let plan = plan_install(paths)?;
     let adb = match ctx.adb() {
@@ -750,6 +758,9 @@ pub fn install(
                 group.len()
             ));
         }
+        if aot && !pkg.is_empty() {
+            compile_best_effort(&adb, &pkg, "speed");
+        }
         let obbs = push_obbs(&adb, &pkg, &plan.obbs)?;
         let imports = import_packs(&adb, &plan.imports)?;
         if plan.apks.is_empty() && obbs == 0 && imports == 0 {
@@ -776,6 +787,42 @@ pub fn install(
     })();
     plan.cleanup();
     result
+}
+
+pub const COMPILE_MODES: [&str; 3] = ["speed", "speed-profile", "quicken"];
+
+/// AOT-compile an installed package. Under TCG a fully compiled app skips the
+/// interpreter warm-up that otherwise triggers startup ANRs.
+pub fn compile(ctx: &Ctx, pkg: &str, mode: &str) -> Result<(), String> {
+    if !COMPILE_MODES.contains(&mode) {
+        return Err(format!(
+            "unknown compile mode {mode:?}; choose one of {}",
+            COMPILE_MODES.join(", ")
+        ));
+    }
+    let adb = ctx.adb()?;
+    let started = Instant::now();
+    let out = adb.sh(&format!("cmd package compile -m {mode} -f {}", shq(pkg)))?;
+    let ms = started.elapsed().as_millis();
+    let msg = out.trim().to_string();
+    ctx.emit(
+        &format!("compiled {pkg} ({mode}) in {ms}ms: {msg}"),
+        &format!(
+            "{{\"package\":{},\"mode\":{},\"duration_ms\":{},\"output\":{}}}",
+            jstr(pkg),
+            jstr(mode),
+            ms,
+            jstr(&msg)
+        ),
+    );
+    Ok(())
+}
+
+fn compile_best_effort(adb: &Adb, pkg: &str, mode: &str) {
+    match adb.sh(&format!("cmd package compile -m {mode} -f {}", shq(pkg))) {
+        Ok(o) => log(&format!("AOT {mode}: {}", o.trim())),
+        Err(e) => log(&format!("warning: AOT compile ({mode}) failed: {e}")),
+    }
 }
 
 pub fn uninstall(ctx: &Ctx, pkg: &str) -> Result<(), String> {
@@ -1729,6 +1776,8 @@ pub struct SmokeOpts {
     pub ui_timeout: u64,
     /// Shell commands to run after the app is up (deep links, taps, etc.).
     pub actions: Vec<String>,
+    /// AOT-compile the package after install (faster, ANR-free TCG startups).
+    pub aot: bool,
 }
 
 pub fn smoke(ctx: &Ctx, o: &SmokeOpts) -> Result<(), String> {
@@ -1771,7 +1820,7 @@ pub fn smoke(ctx: &Ctx, o: &SmokeOpts) -> Result<(), String> {
 
     // Fresh buffer so the report only carries this run's evidence.
     let _ = adb.out(&["logcat", "-c"]);
-    let install_err = install(ctx, &paths, false, Some(&package), None).err();
+    let install_err = install(ctx, &paths, false, Some(&package), None, o.aot).err();
     md.push_str(&format!(
         "- install: {}\n",
         if install_err.is_some() { "failed" } else { "success" }
@@ -2974,25 +3023,38 @@ pub fn doctor(ctx: &Ctx) -> Result<(), String> {
         format!("gpu modes: {}", avd::GPU_MODES.join(", ")),
     ];
     let mut warnings = Vec::new();
-    if adb::host_is_x86() {
+    let docker = util::which("docker").is_some();
+    let binder = binder_available();
+    let binfmt = binfmt_aarch64();
+    lines.push(format!(
+        "redroid: docker={} binderfs={} binfmt-qemu-aarch64={}",
+        yes_no(docker),
+        yes_no(binder),
+        yes_no(binfmt)
+    ));
+    let arm64 = if avd::host_abi() == avd::HostAbi::Arm64 {
+        format!(
+            "native (arm64-v8a; system-images;android-{};{};arm64-v8a)",
+            avd::DEFAULT_API,
+            avd::default_image()
+        )
+    } else if adb::host_is_x86() {
         match avd::arm_translation_image(avd::DEFAULT_API) {
-            Some(image) => lines.push(format!(
-                "arm64 layer: {image} x86_64 (libndk_translation; `up --abi arm64-v8a`)"
-            )),
-            None => warnings.push(format!(
-                "arm64 layer: image missing; `up --abi arm64-v8a` will download system-images;android-{};google_apis_playstore;x86_64",
+            Some(image) => format!(
+                "translated ({image} x86_64 + libndk_translation — partial; games, Frida, custom preloaders, and /data/local/tmp arm64 binaries may fail)"
+            ),
+            None if docker && binder && binfmt => {
+                "redroid (needs docker + binderfs + binfmt qemu-aarch64; run `redroid up` with an arm64 image)".to_string()
+            }
+            None => format!(
+                "none (run `bootstrap.sh --with-arm64` for the x86_64 bridge; needs system-images;android-{};google_apis_playstore;x86_64)",
                 avd::DEFAULT_API
-            )),
+            ),
         }
-    } else if avd::host_abi() == avd::HostAbi::Arm64 {
-        let image = avd::default_image();
-        lines.push(format!(
-            "arm64: {image} arm64-v8a (system-images;android-{};{image};arm64-v8a)",
-            avd::DEFAULT_API
-        ));
     } else {
-        warnings.push(format!("host arch {host}: no matching Android system images"));
-    }
+        format!("none (host arch {host} has no matching Android system images)")
+    };
+    lines.push(format!("arm64 support: {arm64}"));
     // Warn about AVDs this host's emulator cannot execute natively.
     for name in &avds {
         if let Some(abi) = avd::avd_abi(name) {
@@ -3090,6 +3152,10 @@ pub fn avds(ctx: &Ctx) -> Result<(), String> {
 fn session_dir() -> PathBuf {
     util::home().join(".statica/sessions")
 }
+
+/// Socket header magic. Older clients sent the length first; the daemon still
+/// accepts that shape and falls back to the 300 s default timeout.
+const SESSION_MAGIC: u32 = 0x5354_4131;
 
 fn session_socket(name: &str, serial: &str) -> Result<PathBuf, String> {
     if name.is_empty()
@@ -3189,12 +3255,52 @@ fn session_stop(name: &str, serial: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Kill a daemon that no longer answers on its socket (unclosed quote, hung
+/// guest command). The socket alone cannot recover a daemon stuck mid-command.
+fn session_kill_daemon(name: &str, serial: &str) {
+    let Ok(rd) = fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let pid = entry.file_name().to_string_lossy().to_string();
+        if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let args: Vec<String> = raw
+            .split(|b| *b == 0)
+            .map(|s| String::from_utf8_lossy(s).to_string())
+            .collect();
+        let is_daemon = args.iter().any(|a| a == "__session")
+            && args.iter().any(|a| a == name)
+            && args.iter().any(|a| a == serial);
+        if is_daemon {
+            let _ = Command::new("kill").args(["-9", &pid]).status();
+        }
+    }
+}
+
+fn session_reset(name: &str, serial: &str) -> Result<(), String> {
+    use std::os::unix::net::UnixStream;
+    let sock = session_socket(name, serial)?;
+    if let Ok(mut stream) = UnixStream::connect(&sock) {
+        let _ = write_u32(&mut stream, 0);
+    }
+    let _ = fs::remove_file(&sock);
+    session_kill_daemon(name, serial);
+    log(&format!("session {name} reset"));
+    Ok(())
+}
+
 fn session_run(
     ctx: &Ctx,
     name: &str,
     cmd: &str,
     cwd: Option<&str>,
     envs: &[String],
+    timeout_secs: u64,
 ) -> Result<(), String> {
     let mut full = String::new();
     if let Some(dir) = cwd {
@@ -3221,12 +3327,15 @@ fn session_run(
         full.push_str(&format!("export {}={}; ", shq(key), shq(value)));
     }
     full.push_str(cmd);
+    let timeout_secs = timeout_secs.clamp(1, 86_400);
     let mut stream = session_connect(name, &ctx.serial)?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(300)))
+        .set_read_timeout(Some(Duration::from_secs(timeout_secs + 5)))
         .map_err(|e| format!("session timeout: {e}"))?;
     let bytes = full.as_bytes();
+    write_u32(&mut stream, SESSION_MAGIC).map_err(|e| format!("session write: {e}"))?;
     write_u32(&mut stream, bytes.len() as u32).map_err(|e| format!("session write: {e}"))?;
+    write_u32(&mut stream, timeout_secs as u32).map_err(|e| format!("session write: {e}"))?;
     stream.write_all(bytes).map_err(|e| format!("session write: {e}"))?;
     let code = read_u32(&mut stream).map_err(|e| format!("session read: {e}"))? as i32;
     let len = read_u32(&mut stream).map_err(|e| format!("session read: {e}"))? as usize;
@@ -3304,13 +3413,23 @@ pub fn session_daemon(name: &str, serial: &str) -> Result<(), String> {
         };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
         loop {
-            let len = match read_u32(&mut stream) {
+            let first = match read_u32(&mut stream) {
                 Ok(0) => {
                     stopping = true;
                     break;
                 }
-                Ok(n) => n as usize,
+                Ok(n) => n,
                 Err(_) => break,
+            };
+            let (len, timeout_secs) = if first == SESSION_MAGIC {
+                let len = match read_u32(&mut stream) {
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                let secs = read_u32(&mut stream).unwrap_or(300).clamp(1, 86_400) as u64;
+                (len as usize, secs)
+            } else {
+                (first as usize, 300)
             };
             if len > 1_000_000 {
                 break;
@@ -3329,7 +3448,7 @@ pub fn session_daemon(name: &str, serial: &str) -> Result<(), String> {
             if stdin.write_all(script.as_bytes()).is_err() || stdin.flush().is_err() {
                 break;
             }
-            let deadline = Instant::now() + Duration::from_secs(300);
+            let deadline = Instant::now() + Duration::from_secs(timeout_secs);
             let mut out = Vec::new();
             let (code, body) = loop {
                 match rx.recv_timeout(Duration::from_millis(500)) {
@@ -3349,7 +3468,10 @@ pub fn session_daemon(name: &str, serial: &str) -> Result<(), String> {
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
-                        break (-1, b"session command timed out".to_vec());
+                        // Restart the shell rather than leaving it mid-command:
+                        // a timed-out guest command would poison later calls.
+                        stopping = true;
+                        break (-1, b"session command timed out; session restarted".to_vec());
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         break (-1, b"guest shell exited".to_vec());
@@ -3377,6 +3499,9 @@ pub fn session_daemon(name: &str, serial: &str) -> Result<(), String> {
             {
                 break;
             }
+            if stopping {
+                break;
+            }
         }
     }
     let _ = child.kill();
@@ -3393,16 +3518,35 @@ pub fn shell(
     envs: &[String],
     session: Option<&str>,
     stop_session: bool,
+    reset_session: bool,
+    timeout: Option<u64>,
 ) -> Result<(), String> {
+    if let Some(secs) = timeout {
+        if secs == 0 {
+            return Err("--timeout must be greater than zero".into());
+        }
+    }
     if let Some(name) = session {
         if stop_session {
             return session_stop(name, &ctx.serial);
+        }
+        if reset_session {
+            session_reset(name, &ctx.serial)?;
+            if cmd.is_none() {
+                return Ok(());
+            }
         }
         if interactive {
             return Err("--session runs persistent commands; use `shell -t` for an attached PTY".into());
         }
         let cmd = cmd.ok_or("shell --session needs a command")?;
-        return session_run(ctx, name, cmd, cwd, envs);
+        return session_run(ctx, name, cmd, cwd, envs, timeout.unwrap_or(300));
+    }
+    if timeout.is_some() {
+        return Err(
+            "--timeout applies to `shell --session`; set STATICA_ADB_TIMEOUT for one-shot shells"
+                .into(),
+        );
     }
     let adb = ctx.adb()?;
     if interactive || cmd.is_none() {
@@ -4848,6 +4992,14 @@ fn docker_ready() -> Result<(), String> {
     Ok(())
 }
 
+fn yes_no(v: bool) -> &'static str {
+    if v {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
 fn binder_available() -> bool {
     Path::new("/dev/binderfs").exists() || Path::new("/dev/binder").exists()
 }
@@ -4862,6 +5014,31 @@ fn binfmt_aarch64() -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+/// Does a locally present Redroid image carry an ARM bridge? Images are not
+/// pulled implicitly: a check must not start a multi-GB download.
+fn redroid_image_bridge(image: &str) -> String {
+    let present = Command::new("docker")
+        .args(["image", "inspect", image])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !present {
+        return "not inspected (image not local; docker pull first)".to_string();
+    }
+    if image.contains("arm64") && adb::host_is_x86() && !binfmt_aarch64() {
+        return "not inspected (arm64 image needs binfmt/qemu-aarch64)".to_string();
+    }
+    let probe = "for f in /system/build.prop /system/system_ext/etc/build.prop /system/product/etc/build.prop /system/vendor/build.prop; do [ -f \"$f\" ] && grep -Eq 'libndk_translation\\.so|libhoudini\\.so|ro\\.product\\.cpu\\.abilist=.*arm64-v8a' \"$f\" && exit 0; done; exit 1";
+    match Command::new("docker")
+        .args(["run", "--rm", "--entrypoint", "sh", image, "-c", probe])
+        .output()
+    {
+        Ok(o) if o.status.success() => "libndk/libhoudini".to_string(),
+        Ok(_) => "none".to_string(),
+        Err(e) => format!("not inspected ({e})"),
+    }
 }
 
 /// Run an arm64 Redroid container and attach it over adb. This is the arm64
@@ -5015,26 +5192,31 @@ pub fn redroid(ctx: &Ctx, args: &[String]) -> Result<(), String> {
 
     match sub {
         "check" => {
+            let docker_bin = util::which("docker").is_some();
             let docker = docker_ready();
             let binder = binder_available();
             let binfmt = binfmt_aarch64();
             let host = adb::host_arch();
+            let bridge = redroid_image_bridge(&image);
             let human = format!(
-                "host: {host}\ndocker: {}\nbinderfs: {}\nbinfmt aarch64: {}\nname: {name}\ndefault image: {default_image}\ngpu: {gpu}\npersistent data: {}",
+                "host: {host}\ndocker: {}\ndocker daemon: {}\nbinderfs: {}\nbinfmt qemu-aarch64: {}\nname: {name}\nimage: {image}\nimage arm64 bridge: {bridge}\ngpu: {gpu}\npersistent data: {}",
+                yes_no(docker_bin),
                 if docker.is_ok() { "ok" } else { "unavailable" },
-                if binder { "yes" } else { "no" },
-                if binfmt { "yes" } else { "no" },
+                yes_no(binder),
+                yes_no(binfmt),
                 data_dir.display(),
             );
             ctx.emit(
                 &human,
                 &format!(
-                    "{{\"host\":{},\"docker\":{},\"binderfs\":{},\"binfmt_aarch64\":{},\"image\":{},\"name\":{},\"gpu\":{},\"data\":{}}}",
+                    "{{\"host\":{},\"docker\":{},\"dockerDaemon\":{},\"binderfs\":{},\"binfmt_aarch64\":{},\"image\":{},\"imageBridge\":{},\"name\":{},\"gpu\":{},\"data\":{}}}",
                     jstr(host),
+                    docker_bin,
                     docker.is_ok(),
                     binder,
                     binfmt,
-                    jstr(default_image),
+                    jstr(&image),
+                    jstr(&bridge),
                     jstr(&name),
                     jstr(&gpu),
                     jstr(&data_dir.display().to_string())

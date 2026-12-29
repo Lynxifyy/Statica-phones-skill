@@ -126,8 +126,19 @@ impl Adb {
                 Duration::from_secs(30)
             }
             "emu" => Duration::from_secs(120),
-            "shell" if joined.contains("screencap") || joined.contains("uiautomator") => {
-                Duration::from_secs(120)
+            "shell" => {
+                let sub = args.get(1..).map(|a| a.join(" ")).unwrap_or_default();
+                let sub = sub.trim_start();
+                let liveness = sub.starts_with("getprop")
+                    || sub.starts_with("pidof")
+                    || sub.starts_with("pm path");
+                if liveness {
+                    Duration::from_secs(30)
+                } else if joined.contains("screencap") || joined.contains("uiautomator") {
+                    Duration::from_secs(120)
+                } else {
+                    Duration::from_secs(1800)
+                }
             }
             _ => Duration::from_secs(1800),
         }
@@ -434,6 +445,30 @@ mod tests {
                 "args: {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn shell_liveness_probes_are_short_but_capture_is_not() {
+        assert_eq!(
+            Adb::default_timeout(&["shell", "getprop sys.boot_completed"]).as_secs(),
+            30
+        );
+        assert_eq!(
+            Adb::default_timeout(&["shell", "pidof", "com.example"]).as_secs(),
+            30
+        );
+        assert_eq!(
+            Adb::default_timeout(&["shell", "pm path com.example"]).as_secs(),
+            30
+        );
+        assert_eq!(
+            Adb::default_timeout(&["shell", "screencap -p /sdcard/x.png"]).as_secs(),
+            120
+        );
+        assert_eq!(
+            Adb::default_timeout(&["shell", "ls /sdcard"]).as_secs(),
+            1800
+        );
     }
 
     #[test]

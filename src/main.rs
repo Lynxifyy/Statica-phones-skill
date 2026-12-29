@@ -80,7 +80,9 @@ DEVICE
   avds                          list created AVDs
 
 APPS
-  install [--replace-system] [--pkg P] <apk|.apks|.xapk|.obb|.mcpack|dir>...
+  install [--replace-system] [--aot] [--pkg P] <apk|.apks|.xapk|.obb|.mcpack|dir>...
+                                      --aot AOT-compiles the package (fewer TCG ANRs)
+  compile <package> [--mode speed|speed-profile|quicken]   AOT-compile an installed app
   uninstall <package>
   clear <package>               wipe app data
   launch <package> [--timeout S]
@@ -120,6 +122,8 @@ TERMINAL
   root | unroot                 restart adbd as root / back to shell
   shell [-t|--interactive] [--cwd DIR] [--env K=V]... [--session NAME] [cmd...]
                                       one-shot, persistent session command, or interactive PTY
+  shell --session NAME [--timeout S]  run in a persistent session (default 300 s)
+  shell --session NAME --reset [cmd]  kill and restart a wedged session
   shell --session NAME --stop         stop a persistent shell session
   run-bin FILE [args...] [--timeout S]   push+chmod+execute; checks ELF ABI, --json captures output
   instrument COMPONENT [--es K V]...     am instrument -w (JUnit/Espresso)
@@ -146,7 +150,7 @@ SENSORS / TELEPHONY
 
 EVIDENCE
   smoke --apk F [--apk F2] [--split-dir D] [--pkg P] [--out D] [--dwell S]
-        [--launch-timeout S] [--ui-timeout S] [--action CMD]...
+        [--launch-timeout S] [--ui-timeout S] [--action CMD]... [--aot]
   bench [--iterations N]
 
 DEVICE CONTROL
@@ -217,10 +221,10 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
                 .or(ctx.port);
             let memory = take_value(&mut args, "--memory")
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(2048);
+                .unwrap_or_else(avd::default_memory_mb);
             let cores = take_value(&mut args, "--cores")
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(2);
+                .unwrap_or_else(avd::default_cores);
             let timeout = take_value(&mut args, "--timeout")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1800);
@@ -284,10 +288,10 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             let abi = take_value(&mut args, "--abi");
             let memory = take_value(&mut args, "--memory")
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(2048);
+                .unwrap_or_else(avd::default_memory_mb);
             let cores = take_value(&mut args, "--cores")
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(2);
+                .unwrap_or_else(avd::default_cores);
             let timeout = take_value(&mut args, "--timeout")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1800);
@@ -342,18 +346,25 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
         "avds" => cmd::avds(ctx),
         "install" => {
             let replace_system = take_flag(&mut args, "--replace-system");
+            let aot = take_flag(&mut args, "--aot");
             let pkg = take_value(&mut args, "--pkg");
             let abi = take_value(&mut args, "--abi");
             let paths = positional(&args);
             if paths.is_empty() {
                 return Err("install needs at least one apk, bundle, or directory".into());
             }
-            cmd::install(ctx, &paths, replace_system, pkg.as_deref(), abi.as_deref())
+            cmd::install(ctx, &paths, replace_system, pkg.as_deref(), abi.as_deref(), aot)
         }
         "uninstall" => {
             let p = positional(&args);
             let pkg = p.first().ok_or("uninstall needs a package")?;
             cmd::uninstall(ctx, pkg)
+        }
+        "compile" => {
+            let mode = take_value(&mut args, "--mode").unwrap_or_else(|| "speed-profile".into());
+            let p = positional(&args);
+            let pkg = p.first().ok_or("compile needs a package")?;
+            cmd::compile(ctx, pkg, &mode)
         }
         "clear" => {
             let p = positional(&args);
@@ -517,8 +528,10 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             let envs = take_values(&mut args, "--env");
             let session = take_value(&mut args, "--session");
             let stop_session = take_flag(&mut args, "--stop");
+            let reset_session = take_flag(&mut args, "--reset");
+            let timeout = take_value(&mut args, "--timeout").and_then(|v| v.parse().ok());
             let cmdline = positional(&args).join(" ");
-            if cmdline.is_empty() && !interactive && !stop_session {
+            if cmdline.is_empty() && !interactive && !stop_session && !reset_session {
                 return Err("shell needs a command (or -t for an interactive PTY)".into());
             }
             let command = if cmdline.is_empty() { None } else { Some(cmdline.as_str()) };
@@ -530,6 +543,8 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
                 &envs,
                 session.as_deref(),
                 stop_session,
+                reset_session,
+                timeout,
             )
         }
         "smoke" => {
@@ -550,6 +565,7 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(60);
             let actions = take_values(&mut args, "--action");
+            let aot = take_flag(&mut args, "--aot");
             cmd::smoke(
                 ctx,
                 &cmd::SmokeOpts {
@@ -561,6 +577,7 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
                     launch_timeout,
                     ui_timeout,
                     actions,
+                    aot,
                 },
             )
         }

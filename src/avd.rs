@@ -97,6 +97,9 @@ pub struct Guest {
     pub camera_front: String,
     pub storage_mb: Option<u32>,
     pub writable_system: bool,
+    /// RAM and vCPU count written into config.ini and passed to the emulator.
+    pub memory_mb: u32,
+    pub cores: u32,
 }
 
 impl Guest {
@@ -116,6 +119,8 @@ impl Guest {
             camera_front: "none".to_string(),
             storage_mb: None,
             writable_system: false,
+            memory_mb: 2048,
+            cores: 2,
         }
     }
 
@@ -181,6 +186,9 @@ fn config_body(body: &str, g: &Guest) -> String {
         "hw.gpu.mode",
         "hw.camera.back",
         "hw.camera.front",
+        "hw.ramSize",
+        "hw.cpu.ncore",
+        "showDeviceFrame",
         "disk.dataPartition.size",
         "hw.keyboard",
         "hw.mainKeys",
@@ -200,6 +208,9 @@ fn config_body(body: &str, g: &Guest) -> String {
     lines.push(format!("hw.gpu.mode = {}", g.gpu));
     lines.push(format!("hw.camera.back = {}", g.camera_back));
     lines.push(format!("hw.camera.front = {}", g.camera_front));
+    lines.push(format!("hw.ramSize = {}", g.memory_mb));
+    lines.push(format!("hw.cpu.ncore = {}", g.cores));
+    lines.push("showDeviceFrame = no".to_string());
     lines.push("hw.keyboard = yes".to_string());
     lines.push("hw.mainKeys = no".to_string());
     match g.storage_mb {
@@ -318,6 +329,35 @@ pub fn ensure_avd(g: &Guest) -> Result<(), String> {
     ensure_config(g)
 }
 
+/// Host RAM in MiB, from /proc/meminfo (Linux). None elsewhere.
+pub fn host_memory_mb() -> Option<u32> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = text
+        .lines()
+        .find(|l| l.starts_with("MemTotal:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    Some((kb / 1024) as u32)
+}
+
+/// Half the host RAM, clamped to 2–8 GiB. The host also runs the emulator's
+/// TCG translation, so leaving it half is the practical ceiling.
+pub fn default_memory_mb() -> u32 {
+    host_memory_mb()
+        .map(|m| (m / 2).clamp(2048, 8192))
+        .unwrap_or(2048)
+}
+
+/// One core less than the host, capped at the emulator's 4-core limit.
+pub fn default_cores() -> u32 {
+    let n = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(2);
+    n.saturating_sub(1).clamp(1, 4)
+}
+
 /// Read the guest ABI recorded in an AVD's config (for doctor warnings).
 pub fn avd_abi(name: &str) -> Option<String> {
     let cfg = avd_home().join(format!("{name}.avd/config.ini"));
@@ -328,15 +368,37 @@ pub fn avd_abi(name: &str) -> Option<String> {
     })
 }
 
+/// True when a build.prop advertises Android's ARM native bridge: either the
+/// bridge library itself or an `abilist` that includes arm64-v8a.
+fn prop_has_arm_bridge(body: &str) -> bool {
+    body.contains("libndk_translation.so")
+        || body.contains("libhoudini.so")
+        || body.lines().any(|l| {
+            let l = l.trim();
+            l.starts_with("ro.product.cpu.abilist") && l.contains("arm64-v8a")
+        })
+}
+
+/// Scan the split property files as well as the root `build.prop`: newer
+/// images move the bridge declaration into product/vendor/system_ext.
+fn props_indicate_arm_bridge(root: &Path) -> bool {
+    [
+        "build.prop",
+        "system_ext/etc/build.prop",
+        "product/etc/build.prop",
+        "vendor/build.prop",
+    ]
+    .iter()
+    .filter_map(|rel| std::fs::read_to_string(root.join(rel)).ok())
+    .any(|s| prop_has_arm_bridge(&s))
+}
+
 /// True when this x86_64 image carries Android's ARM native bridge. The
 /// `google_apis_playstore` image advertises `abilist=x86_64,arm64-v8a` and
-/// `ro.dalvik.vm.native.bridge=libndk_translation.so` in its build.prop.
+/// `ro.dalvik.vm.native.bridge=libndk_translation.so` in its properties.
 pub fn image_has_arm_translation(api: u32, image: &str) -> bool {
-    let prop = util::sdk_root()
-        .join(format!("system-images/android-{api}/{image}/x86_64/build.prop"));
-    std::fs::read_to_string(prop)
-        .map(|s| s.contains("libndk_translation.so") || s.contains("libhoudini.so"))
-        .unwrap_or(false)
+    let root = util::sdk_root().join(format!("system-images/android-{api}/{image}/x86_64"));
+    props_indicate_arm_bridge(&root)
 }
 
 pub fn arm_translation_image(api: u32) -> Option<&'static str> {
@@ -748,7 +810,8 @@ mod tests {
         let merged = config_body(body, &g);
         assert!(merged.contains("hw.gpu.enabled = yes"), "{merged}");
         assert!(merged.contains("disk.dataPartition.size = 12G"), "{merged}");
-        assert!(merged.contains("hw.ramSize = 4096"), "{merged}");
+        // RAM is Statica-managed now; the launch flags decide the value.
+        assert!(merged.contains("hw.ramSize = 2048"), "{merged}");
         // Exactly one dataPartition line even though one already existed.
         assert_eq!(merged.matches("disk.dataPartition.size").count(), 1);
 
@@ -756,5 +819,66 @@ mod tests {
         let overridden = config_body(body, &g);
         assert!(overridden.contains("disk.dataPartition.size = 2048M"), "{overridden}");
         assert_eq!(overridden.matches("disk.dataPartition.size").count(), 1);
+    }
+
+    #[test]
+    fn config_body_merges_ram_cores_and_frame() {
+        let mut g = Guest::new(Some(DEFAULT_API), None, None, None);
+        g.memory_mb = 3072;
+        g.cores = 4;
+        let body =
+            "hw.ramSize = 4096\nhw.cpu.ncore = 2\nshowDeviceFrame = yes\ndisk.dataPartition.size = 12G\n";
+        let merged = config_body(body, &g);
+        assert!(merged.contains("hw.ramSize = 3072"), "{merged}");
+        assert!(merged.contains("hw.cpu.ncore = 4"), "{merged}");
+        assert!(merged.contains("showDeviceFrame = no"), "{merged}");
+        assert!(merged.contains("disk.dataPartition.size = 12G"), "{merged}");
+        for key in [
+            "hw.ramSize",
+            "hw.cpu.ncore",
+            "showDeviceFrame",
+            "disk.dataPartition.size",
+        ] {
+            assert_eq!(merged.matches(key).count(), 1, "{key} duplicated in {merged}");
+        }
+    }
+
+    #[test]
+    fn host_sizing_defaults_are_bounded() {
+        assert!((2048..=8192).contains(&default_memory_mb()));
+        assert!((1..=4).contains(&default_cores()));
+    }
+
+    #[test]
+    fn arm_bridge_props_are_detected_in_split_files() {
+        assert!(prop_has_arm_bridge(
+            "ro.dalvik.vm.native.bridge=libndk_translation.so\n"
+        ));
+        assert!(prop_has_arm_bridge(
+            "ro.product.cpu.abilist=x86_64,arm64-v8a\n"
+        ));
+        assert!(prop_has_arm_bridge(
+            "ro.dalvik.vm.native.bridge=libhoudini.so\n"
+        ));
+        assert!(!prop_has_arm_bridge(
+            "ro.product.cpu.abilist=x86_64,x86\n"
+        ));
+    }
+
+    #[test]
+    fn image_props_scan_product_and_vendor_files() {
+        let root = std::env::temp_dir().join(format!("statica-props-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("product/etc")).unwrap();
+        std::fs::write(
+            root.join("product/etc/build.prop"),
+            "ro.product.cpu.abilist=x86_64,arm64-v8a\n",
+        )
+        .unwrap();
+        assert!(props_indicate_arm_bridge(&root));
+        std::fs::write(root.join("product/etc/build.prop"), "ro.product.cpu.abilist=x86_64\n")
+            .unwrap();
+        assert!(!props_indicate_arm_bridge(&root));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

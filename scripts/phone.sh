@@ -13,6 +13,13 @@
 #   logs      Dump logcat, optionally only crashes.
 #   shell     Run an adb shell command.
 #   smoke     Install + launch + screenshot + crash scan, write a report.
+#   compile-speed PKG  AOT-compile an installed app (faster TCG startup).
+#   pull      Copy a file from the device (pull REMOTE [LOCAL]).
+#   push      Copy a file to the device (push LOCAL REMOTE).
+#   forward   adb forward LOCAL REMOTE.
+#   reverse   adb reverse REMOTE LOCAL.
+#   dismiss   Close ANR/error dialogs and print the focused window.
+#   doctor    Print SDK, emulator, acceleration and arm64 status.
 #   down      Shut the device down.
 set -euo pipefail
 
@@ -402,6 +409,87 @@ cmd_shell() {
   "$ADB" -s "$(serial)" shell "$@"
 }
 
+cmd_pull() {
+  require_sdk
+  [ $# -ge 1 ] || die "pull needs REMOTE [LOCAL]"
+  "$ADB" -s "$(serial)" pull "$1" "${2:-.}"
+}
+
+cmd_push() {
+  require_sdk
+  [ $# -eq 2 ] || die "push needs LOCAL REMOTE"
+  "$ADB" -s "$(serial)" push "$1" "$2"
+}
+
+cmd_forward() {
+  require_sdk
+  [ $# -eq 2 ] || die "forward needs LOCAL REMOTE (e.g. tcp:8080 tcp:8080)"
+  "$ADB" -s "$(serial)" forward "$1" "$2"
+}
+
+cmd_reverse() {
+  require_sdk
+  [ $# -eq 2 ] || die "reverse needs REMOTE LOCAL"
+  "$ADB" -s "$(serial)" reverse "$1" "$2"
+}
+
+cmd_dismiss() {
+  require_sdk
+  local s; s=$(serial)
+  "$ADB" -s "$s" shell settings put global hide_error_dialogs 1 >/dev/null 2>&1 || true
+  "$ADB" -s "$s" shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1 || true
+  "$ADB" -s "$s" shell input keyevent 4 >/dev/null 2>&1 || true
+  local focus
+  focus=$("$ADB" -s "$s" shell dumpsys window 2>/dev/null | grep -m1 mCurrentFocus | tr -d '\r' || true)
+  echo "${focus:-no focused window}"
+}
+
+cmd_compile_speed() {
+  require_sdk
+  local pkg=${1:-}
+  [ -n "$pkg" ] || die "compile-speed needs a package"
+  "$ADB" -s "$(serial)" shell cmd package compile -m speed -f "$pkg"
+}
+
+cmd_doctor() {
+  local sdk_state=missing adb_state=missing emu_state=missing java_state=missing accel=tcg
+  if [ -d "$SDK" ]; then sdk_state=present; fi
+  if [ -x "$ADB" ]; then adb_state=ok; fi
+  if [ -x "$EMULATOR" ]; then emu_state=ok; fi
+  java_state=$(command -v java 2>/dev/null || echo missing)
+  if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then accel=kvm; fi
+  echo "sdk: $SDK ($sdk_state)"
+  echo "adb: $adb_state"
+  echo "emulator: $emu_state"
+  echo "java: $java_state"
+  echo "host arch: $(uname -m)"
+  echo "default abi: $ABI"
+  echo "accel: $accel"
+  echo "avd home: ${STATICA_AVD_HOME:-$HOME/.android/avd}"
+  case "$(uname -m)" in
+    aarch64|arm64)
+      echo "arm64 support: native (arm64-v8a)"
+      ;;
+    *)
+      local img="$SDK/system-images/android-${API}/google_apis_playstore/x86_64" rel found=""
+      for rel in build.prop system_ext/etc/build.prop product/etc/build.prop vendor/build.prop; do
+        [ -f "$img/$rel" ] || continue
+        if grep -qE 'libndk_translation\.so|libhoudini\.so|ro\.product\.cpu\.abilist=.*arm64-v8a' "$img/$rel"; then
+          found=$rel
+          break
+        fi
+      done
+      if [ -n "$found" ]; then
+        echo "arm64 support: translated (libndk_translation — partial; games, Frida, prebuilt arm64 binaries may fail)"
+      elif command -v docker >/dev/null 2>&1 && { [ -e /dev/binderfs ] || [ -e /dev/binder ]; } && grep -qs qemu-aarch64 /proc/sys/fs/binfmt_misc/* 2>/dev/null; then
+        echo "arm64 support: redroid (docker + binderfs + binfmt qemu-aarch64)"
+      else
+        echo "arm64 support: none (run bootstrap.sh --with-arm64, or redroid/connect)"
+      fi
+      ;;
+  esac
+}
+
 cmd_smoke() {
   require_sdk
   local apk="" pkg="" out="statica-report" dwell=10
@@ -521,7 +609,7 @@ cmd_down() {
   echo "stopped $s"
 }
 
-usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; }
 
 main() {
   local cmd=${1:-}; [ -n "$cmd" ] || { usage; exit 1; }
@@ -534,7 +622,8 @@ main() {
     esac
   done
   case "$cmd" in
-    up|setup|wait|status|install|launch|shot|ui|tap|swipe|text|key|logs|shell|smoke|down|grant|net) "cmd_$cmd" "${rest[@]}" ;;
+    up|setup|wait|status|install|launch|shot|ui|tap|swipe|text|key|logs|shell|smoke|down|grant|net|pull|push|forward|reverse|dismiss|doctor) "cmd_$cmd" "${rest[@]}" ;;
+    compile-speed) cmd_compile_speed "${rest[@]}" ;;
     *) usage; exit 1 ;;
   esac
 }

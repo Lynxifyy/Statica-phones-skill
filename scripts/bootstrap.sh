@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # Install the Android SDK pieces Statica Phone needs.
 #
-# Usage: bootstrap.sh [extra sdkmanager packages...]
+# Usage: bootstrap.sh [--with-arm64] [extra sdkmanager packages...]
 # Env:   ANDROID_HOME (default: $HOME/.statica/sdk), CMDLINE_TOOLS_VERSION,
 #        STATICA_CMDLINE_SHA256 (pin the tools zip checksum),
 #        STATICA_ABI (default: host arch), STATICA_IMAGE (default: google_apis
-#        on arm64, default on x86_64), STATICA_ARM64=1 (on x86_64 also install
-#        the Play image used by the arm64 native bridge)
+#        on arm64, default on x86_64), STATICA_ARM64=1 (same as --with-arm64)
 set -euo pipefail
 
 SDK=${ANDROID_HOME:-${STATICA_SDK:-$HOME/.statica/sdk}}
@@ -27,6 +26,25 @@ fi
 
 die() { printf 'bootstrap: %s\n' "$*" >&2; exit 1; }
 log() { printf 'bootstrap: %s\n' "$*" >&2; }
+
+# The Play image is the x86_64 ARM bridge. Verify the bridge declaration after
+# install, including the split property files newer images use.
+verify_arm_bridge() {
+  local base="$SDK/system-images/android-${API}/google_apis_playstore/x86_64"
+  local rel found=""
+  for rel in build.prop system_ext/etc/build.prop product/etc/build.prop vendor/build.prop; do
+    [ -f "$base/$rel" ] || continue
+    if grep -qE 'libndk_translation\.so|libhoudini\.so|ro\.product\.cpu\.abilist=.*arm64-v8a' "$base/$rel"; then
+      found=$rel
+      break
+    fi
+  done
+  if [ -n "$found" ]; then
+    log "arm64 bridge: verified in $base/$found"
+  else
+    log "warning: no libndk/libhoudini/arm64 abilist under $base; translation may not work"
+  fi
+}
 
 command -v java >/dev/null || die "no java found; install a JDK 17+ first (Debian: sudo apt-get install -y openjdk-21-jdk-headless)"
 command -v unzip >/dev/null || die "unzip is required"
@@ -66,12 +84,26 @@ if ! yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses >/dev/null 2>&1; then
 fi
 
 packages=("platform-tools" "emulator" "system-images;android-${API};${IMAGE};${ABI}")
-if [ "${STATICA_ARM64:-0}" = "1" ] && [ "$HOST_ABI" = "x86_64" ]; then
+WITH_ARM64=${STATICA_ARM64:-0}
+extra_packages=()
+for arg in "$@"; do
+  case "$arg" in
+    --with-arm64) WITH_ARM64=1 ;;
+    *) extra_packages+=("$arg") ;;
+  esac
+done
+if [ "$WITH_ARM64" = "1" ] && [ "$HOST_ABI" = "x86_64" ]; then
   packages+=("system-images;android-${API};google_apis_playstore;x86_64")
+elif [ "$WITH_ARM64" = "1" ]; then
+  log "arm64 host: system images are native arm64-v8a; no x86_64 bridge needed"
 fi
-if [ $# -gt 0 ]; then packages+=("$@"); fi
+if [ ${#extra_packages[@]} -gt 0 ]; then packages+=("${extra_packages[@]}"); fi
 log "installing: ${packages[*]}"
 "$SDKMANAGER" --sdk_root="$SDK" --install "${packages[@]}"
+
+if [ "$WITH_ARM64" = "1" ] && [ "$HOST_ABI" = "x86_64" ]; then
+  verify_arm_bridge
+fi
 
 if command -v cargo >/dev/null; then
   log "building the statica CLI (Rust)"
