@@ -13,12 +13,12 @@ the original bash implementation (fallback, and a readable reference for the raw
 
 | Command | Purpose |
 | --- | --- |
-| `statica up` | Boot or reuse a headless device; `--image`, `--device`, `--gpu`, `--audio`, `--camera-*`, `--storage`, `--memory`, `--cores`, `--writable-system`, `--bluetooth`, `--fast` |
+| `statica up` | Boot or reuse a headless device; `--image`, `--device`, `--gpu auto\|swiftshader_indirect\|angle_indirect\|host\|guest\|off`, `--audio`, `--camera-*`, `--storage`, `--memory`, `--cores`, `--writable-system`, `--bluetooth`, `--fast`; `--gpu auto` uses the host GPU only when `/dev/dri/renderD128` is usable and logs why it fell back |
 | `statica snapshot list\|save\|load\|delete [NAME]` | Quick-boot snapshots; `down --save` saves one before stopping |
 | `statica connect HOST[:PORT]` | Attach a physical arm64 phone or Redroid/Waydroid container; use its serial with `--serial` |
-| `statica redroid up\|down\|status\|check` | Persistent Redroid container (x86_64 or arm64); `--name`, `--gpu`, `--width/--height/--dpi/--fps`; data under `~/.statica/redroid/<name>/data` |
+| `statica redroid up\|down\|status\|check` | Persistent Redroid container (x86_64 or arm64); `--name`, `--gpu`, `--width/--height/--dpi/--fps`; data under `~/.statica/redroid/<name>/data`; `check` prints the exact install command for each missing prerequisite, and `check --with-bridge` asserts that a local x86_64 image actually ships libndk/libhoudini (statica never pulls images) |
 | `statica status` / `doctor` | Devices and versions / host readiness, arch-vs-ABI warnings |
-| `statica preflight app.apk` | minSdk, targetSdk, ABI and launcher checks before install |
+| `statica preflight app.apk` | minSdk, targetSdk, ABI (aapt + `lib/<abi>/` from the APK zip), launcher checks, Frida/gadget/preloader sidecars, and an explicit warning when an arm64-only APK would run under libndk/libhoudini translation |
 | `statica install app.apk` | APKs, split dirs, `.apks`/`.xapk` bundles, `.obb`, and `.mcpack`/`.mcworld`/`.mcaddon`; `--abi arm64-v8a` forces a translated ABI on the Play image; `--aot` compiles the app after install |
 | `statica compile <package> [--mode speed\|speed-profile\|quicken]` | AOT-compile an installed app (`cmd package compile`); `speed` removes most startup ANRs on TCG |
 | `statica launch <package>` | Start the launcher activity and wait for it to be resumed |
@@ -30,7 +30,7 @@ the original bash implementation (fallback, and a readable reference for the raw
 | `statica tap/swipe/text/key` / `gesture` | Coordinates, keys, long-press/double-tap/drag/scroll/pinch; `sendevent` replays raw multi-touch |
 | `statica keymap FILE --press KEY` | BlueStacks-style keyboard-to-touch bindings (`tap`, `longpress`, `swipe`, `key`, `text`); coordinates accept `%` of the current display |
 | `statica logs [--crash] [--pkg P] [--follow] [--level E] [--tag T] [--since T]` | logcat snapshots or a live filtered stream |
-| `statica shell -t` / `shell --session NAME CMD` / `run-bin F` | Interactive PTY / persistent shell (cwd, exported env and background jobs survive separate calls) / execute a pushed native binary; `shell` accepts `--cwd`, repeatable `--env K=V`, `--session ... --timeout S`, and `--session ... --reset` to restart a wedged session; `run-bin` checks ELF ABI and `--json` captures output |
+| `statica shell -t` / `shell --session NAME CMD` / `run-bin F` | Interactive PTY / persistent shell (cwd, exported env and background jobs survive separate calls) / execute a pushed native binary; `shell` accepts `--cwd`, repeatable `--env K=V`, `--session ... --timeout S`, and `--session ... --reset` to restart a wedged session; `--json` gives session runs structured `stdout`, `stderr`, `exit` and `duration_ms` instead of merged output; `run-bin` checks ELF ABI and `--json` captures output |
 | `statica inputs` / `trace` | Input devices and multitouch caps / `atrace` capture |
 | `statica instrument COMPONENT` | `am instrument -w` for JUnit/Espresso/UIAutomator suites |
 | `statica caps` / `profile <pkg>` | GLES/Vulkan/ABI/native-bridge/display / meminfo + gfxinfo |
@@ -45,13 +45,20 @@ the original bash implementation (fallback, and a readable reference for the raw
 | `statica notifications` / `windows` / `clipboard` | Notification shade, window/surface focus, and real clipboard get/set (the CLI pushes a tiny `app_process` helper because API 35 AOSP dropped `cmd clipboard`) |
 | `statica gms` / `play [PKG]` / `camera` | Play services status, open Play Store, host webcams + guest camera IDs |
 | `statica health` / `record` / `geo` / `net` | Battery, memory, disk / screen recording / GPS / network shaping |
-| `statica smoke --apk F [--apk F2] [--split-dir D] [--aot]` | Full gate: install → launch → screenshot → UI → logcat |
+| `statica smoke --apk F [--apk F2] [--split-dir D] [--aot]` | Full gate: install → launch → screenshot → UI → logcat; `--json` returns `pass`, errors and the report path |
+| `statica bugreport <pkg> [--out DIR] [--timeout S]` | One command for the usual evidence bundle: `device.txt`, `focused_window.txt`, `gfxinfo.txt`, `meminfo.txt`, filtered `logcat.txt`, `crashes.txt`, `ui.txt`, `screenshot.png`, `summary.txt` |
 | `statica down [--all]` | Stop the device(s) |
 
 `smoke` exits non-zero when install or launch fails, the process dies, a `FATAL EXCEPTION`/`ANR`
 block mentions the package, zero frames rendered, or the framebuffer is uniform, and writes
 `report.md`, `screenshot.png`, `ui.txt`, `logcat.txt`, and `crashes.txt` as evidence. Every command
 accepts `--json`.
+
+Two agent-facing details are deliberate: `status` and `doctor` report arm64 capability as
+`native`, `translated` (libndk/libhoudini) or `unsupported` from one bounded `getprop`
+round-trip, and `doctor` also prints which GPU `--gpu auto` would pick on this host. Persistent
+session runs separate stdout and stderr; a timed-out command restarts the session and says so
+instead of leaving the shell wedged mid-command.
 
 ## Requirements
 
@@ -206,6 +213,10 @@ partition warm, and running one device at a time. New levers for speed:
   filesystem allows it; measured 226 s warm vs 559 s cold. If the snapshot loads black (SwiftShader),
   `up` falls back to a cold boot and removes the snapshot rather than showing a black screen.
 - `statica logs --engine` and console **FPS** caps target the exact engine lines and cap rendering.
+- `statica up --gpu auto` picks the host GPU only when `/dev/dri/renderD128` is readable and
+  writable, and logs the fallback reason; `statica install --aot` compiles a large debug APK so
+  the first launch skips interpreter warm-up (the usual TCG ANR), and `doctor` states the same
+  trade-off instead of pretending startup is fast without KVM.
 
 A "500ms boot" needs KVM or cloud hardware — on this host it is **not physically reachable**, and
 that is stated plainly rather than faked.
@@ -245,8 +256,9 @@ The static marketing site (`web/site/`) is published to
   image with `scripts/bootstrap.sh --with-arm64` (or
   `sdkmanager "system-images;android-35;google_apis_playstore;x86_64"`). `doctor` and
   `redroid check` report the available paths (`native`, `translated`, `redroid`, `none`); the
-  latter also prints docker/binderfs/binfmt status and whether the configured image carries
-  libndk/libhoudini. For a real arm64 guest on an x86_64 host, run
+  latter also prints docker/binderfs/binfmt status, the exact fix command for each missing
+  prerequisite, and whether the configured image carries libndk/libhoudini; `preflight` warns
+  before an arm64-only APK is installed onto a translated guest. For a real arm64 guest on an x86_64 host, run
   `statica redroid up --image redroid/redroid:14.0.0_arm64` (needs Docker, binderfs and qemu
   binfmt) or attach a phone with `statica connect`; translation is correct but slow under TCG.
 - No automated Play Store login. Boot `--image google_apis_playstore` for Play services and the

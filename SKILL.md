@@ -107,19 +107,23 @@ It clears logcat, installs, launches, waits, screenshots, dumps UI and logcat, w
 launch fails, the process is gone, a crash block exists, zero frames rendered, or the display is
 uniform. It keeps going after a launch failure so the crash evidence still lands in the report.
 
+For an app that already misbehaves, `statica bugreport <pkg>` writes the same kind of evidence
+without reinstalling: device props/arm64 mode, focused window, gfxinfo, meminfo, filtered logcat,
+crash blocks, UI tree, screenshot and `summary.txt`.
+
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
-| `up [--api N] [--image default\|aosp_atd\|google_atd\|google_apis\|google_apis_playstore] [--abi A] [--device PROFILE] [--gpu MODE] [--audio] [--camera-back M] [--camera-front M] [--storage MB] [--writable-system] [--bluetooth] [--port P] [--memory MB] [--cores N] [--timeout S] [--snapshot\|--fast] [--wipe]` | Boot or reuse a device; prints serial |
+| `up [--api N] [--image default\|aosp_atd\|google_atd\|google_apis\|google_apis_playstore] [--abi A] [--device PROFILE] [--gpu auto\|swiftshader_indirect\|angle_indirect\|host\|guest\|off] [--audio] [--camera-back M] [--camera-front M] [--storage MB] [--writable-system] [--bluetooth] [--port P] [--memory MB] [--cores N] [--timeout S] [--snapshot\|--fast] [--wipe]` | Boot or reuse a device; prints serial |
 | `snapshot list\|save\|load\|delete [NAME]` / `down --save` | Quick-boot snapshots (ext4 AVD home) |
 | `connect HOST[:PORT]` / `disconnect [SERIAL]` | Attach a physical phone or Redroid/Waydroid container; the web Devices page has the same form and stores the serial so the console can target it |
 | `down [--all]` | Stop device(s) |
 | `wait [--timeout S]` | Block until boot completes |
-| `status` | Devices with Android version, API, ABI, boot flag |
-| `doctor` | SDK, adb, emulator, JDK, host arch, acceleration, `arm64 support: native/translated/redroid/none`, redroid docker/binderfs/binfmt, AVD checks |
+| `status` | Devices with Android version, API, ABI, `arm64: native\|translated\|unsupported`, native bridge, boot flag |
+| `doctor` | SDK, adb, emulator, JDK, host arch, acceleration, `arm64 support: native/translated/redroid/none`, guest arm64 mode/bridge, the GPU `--gpu auto` would pick (and why), redroid docker/binderfs/binfmt, AVD checks |
 | `avds` | List AVDs |
-| `preflight <apk>` | Package/minSdk/ABI checks before install |
+| `preflight <apk>` | Package/minSdk/ABI checks before install; ABIs also come from `lib/<abi>/` in the APK zip, jni/preloader sidecars are flagged, and it still works without aapt2 (ABI-only warning); warns when an arm64-only APK would run through libndk/libhoudini translation |
 | `install [--pkg P] [--abi A] [--aot] <apk\|.apks\|.xapk\|.obb\|.mcpack\|dir>...` | Apps, split bundles, OBB data, Minecraft packs; `--abi arm64-v8a` on the Play image; `--aot` compiles after install |
 | `compile <pkg> [--mode speed\|speed-profile\|quicken]` | AOT-compile an installed app; `speed` cuts startup ANRs on TCG |
 | `uninstall <pkg>` / `clear <pkg>` | Remove an app / wipe its data |
@@ -136,7 +140,7 @@ uniform. It keeps going after a launch failure so the crash evidence still lands
 | `wait-text TEXT [--timeout S]` | Wait for text to appear |
 | `dismiss` | Close "isn't responding" dialogs |
 | `logs [--crash] [--pkg P] [--follow] [--since T] [--level E\|W\|I\|D] [--tag T]... [--engine E] [--clear]` | logcat snapshot or live filtered stream |
-| `shell [-t] [--cwd DIR] [--env K=V]... [--session NAME] [cmd...]` / `shell --session NAME --timeout S` / `shell --session NAME --reset [cmd]` / `shell --session NAME --stop` / `run-bin FILE [args...] [--timeout S]` | One-shot shell (JSON exit/stdout/stderr), persistent session (cwd/env/jobs survive calls; explicit timeout, reset a wedged session), interactive PTY, native binary (ELF ABI preflight) |
+| `shell [-t] [--cwd DIR] [--env K=V]... [--session NAME] [cmd...]` / `shell --session NAME --timeout S` / `shell --session NAME --reset [cmd]` / `shell --session NAME --stop` / `run-bin FILE [args...] [--timeout S]` | One-shot shell (JSON exit/stdout/stderr), persistent session (cwd/env/jobs survive calls; explicit timeout, reset a wedged session; a timeout restarts it instead of leaving it stuck; `--json` has separate stdout/stderr), interactive PTY, native binary (ELF ABI preflight) |
 | `instrument COMPONENT [--es K V]...` | `am instrument -w` (JUnit/Espresso/UIAutomator) |
 | `caps` / `profile <pkg>` | GLES/Vulkan/ABI/native bridge/display / meminfo + gfxinfo |
 | `forward LOCAL REMOTE` / `reverse REMOTE LOCAL` | adb port forwarding |
@@ -154,10 +158,11 @@ uniform. It keeps going after a launch failure so the crash evidence still lands
 | `sync LOCAL REMOTE [--watch] [--interval S]` | Push now, then changed files on a timer; shared-folder loop for games/scripts |
 | `keymap FILE [--press KEY\|--list]` | Keyboard-to-touch bindings (`tap/longpress/swipe/key/text`, `%` coordinates) |
 | `pool up N\|down\|status [--base-port P] [--allow-slow]` | Multi-emulator orchestration; one TCG guest at a time unless forced |
-| `redroid up\|down\|status\|check [IMAGE] [PORT]` | Redroid over Docker/adb; `--name NAME --gpu host\|guest --width N --height N --dpi N --fps N`; persistent `/data`; `check` prints docker/binderfs/binfmt and the image's libndk/libhoudini |
+| `redroid up\|down\|status\|check [IMAGE] [PORT]` | Redroid over Docker/adb; `--name NAME --gpu host\|guest --width N --height N --dpi N --fps N`; persistent `/data`; `check` prints docker/binderfs/binfmt plus the exact fix command and the image's libndk/libhoudini; `check --with-bridge` fails unless a local image ships the bridge |
 | `inputs` / `trace [--seconds N] [cats...]` | Input devices + MT caps / atrace capture |
 | `simpleperf <pkg> [--seconds N]` / `strace <pkg> [--seconds N]` | Native CPU profile / syscall trace |
-| `smoke --apk F [--apk F2] [--split-dir D] [--pkg P] [--out D] [--dwell S] [--launch-timeout S] [--ui-timeout S] [--action CMD]... [--aot]` | Evidence gate |
+| `smoke --apk F [--apk F2] [--split-dir D] [--pkg P] [--out D] [--dwell S] [--launch-timeout S] [--ui-timeout S] [--action CMD]... [--aot]` | Evidence gate; `--json` returns `pass`, install/launch errors and the report path |
+| `bugreport <pkg> [--out DIR] [--timeout S]` | One-shot bundle: device props, focused window, gfxinfo, meminfo, filtered logcat, crashes, UI tree, screenshot, `summary.txt` |
 | `bench [--iterations N]` | Latency of adb operations on this host |
 
 Every command accepts `--json` for machine-readable output, and `--port N` / `--serial S` to pick a
