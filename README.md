@@ -13,13 +13,14 @@ the original bash implementation (fallback, and a readable reference for the raw
 
 | Command | Purpose |
 | --- | --- |
-| `statica up` | Boot or reuse a headless device; `--image`, `--device`, `--gpu`, `--audio`, `--camera-*`, `--storage`, `--writable-system`, `--bluetooth`, `--fast` |
+| `statica up` | Boot or reuse a headless device; `--image`, `--device`, `--gpu`, `--audio`, `--camera-*`, `--storage`, `--memory`, `--cores`, `--writable-system`, `--bluetooth`, `--fast` |
 | `statica snapshot list\|save\|load\|delete [NAME]` | Quick-boot snapshots; `down --save` saves one before stopping |
 | `statica connect HOST[:PORT]` | Attach a physical arm64 phone or Redroid/Waydroid container; use its serial with `--serial` |
 | `statica redroid up\|down\|status\|check` | Persistent Redroid container (x86_64 or arm64); `--name`, `--gpu`, `--width/--height/--dpi/--fps`; data under `~/.statica/redroid/<name>/data` |
 | `statica status` / `doctor` | Devices and versions / host readiness, arch-vs-ABI warnings |
 | `statica preflight app.apk` | minSdk, targetSdk, ABI and launcher checks before install |
-| `statica install app.apk` | APKs, split dirs, `.apks`/`.xapk` bundles, `.obb`, and `.mcpack`/`.mcworld`/`.mcaddon`; `--abi arm64-v8a` forces a translated ABI on the Play image |
+| `statica install app.apk` | APKs, split dirs, `.apks`/`.xapk` bundles, `.obb`, and `.mcpack`/`.mcworld`/`.mcaddon`; `--abi arm64-v8a` forces a translated ABI on the Play image; `--aot` compiles the app after install |
+| `statica compile <package> [--mode speed\|speed-profile\|quicken]` | AOT-compile an installed app (`cmd package compile`); `speed` removes most startup ANRs on TCG |
 | `statica launch <package>` | Start the launcher activity and wait for it to be resumed |
 | `statica intent -a ACTION [-d URI] [-n PKG/ACT] [--es K V]` | Deep links, file/MIME intents, typed extras |
 | `statica grant/revoke` / `appops` / `accessibility` / `whitelist` | Runtime permissions, app-ops (overlay, all-files), accessibility services, Doze |
@@ -29,7 +30,7 @@ the original bash implementation (fallback, and a readable reference for the raw
 | `statica tap/swipe/text/key` / `gesture` | Coordinates, keys, long-press/double-tap/drag/scroll/pinch; `sendevent` replays raw multi-touch |
 | `statica keymap FILE --press KEY` | BlueStacks-style keyboard-to-touch bindings (`tap`, `longpress`, `swipe`, `key`, `text`); coordinates accept `%` of the current display |
 | `statica logs [--crash] [--pkg P] [--follow] [--level E] [--tag T] [--since T]` | logcat snapshots or a live filtered stream |
-| `statica shell -t` / `shell --session NAME CMD` / `run-bin F` | Interactive PTY / persistent shell (cwd, exported env and background jobs survive separate calls) / execute a pushed native binary; `shell` accepts `--cwd`, repeatable `--env K=V` and returns JSON exit/stdout/stderr; `run-bin` checks ELF ABI and `--json` captures output |
+| `statica shell -t` / `shell --session NAME CMD` / `run-bin F` | Interactive PTY / persistent shell (cwd, exported env and background jobs survive separate calls) / execute a pushed native binary; `shell` accepts `--cwd`, repeatable `--env K=V`, `--session ... --timeout S`, and `--session ... --reset` to restart a wedged session; `run-bin` checks ELF ABI and `--json` captures output |
 | `statica inputs` / `trace` | Input devices and multitouch caps / `atrace` capture |
 | `statica instrument COMPONENT` | `am instrument -w` for JUnit/Espresso/UIAutomator suites |
 | `statica caps` / `profile <pkg>` | GLES/Vulkan/ABI/native-bridge/display / meminfo + gfxinfo |
@@ -44,7 +45,7 @@ the original bash implementation (fallback, and a readable reference for the raw
 | `statica notifications` / `windows` / `clipboard` | Notification shade, window/surface focus, and real clipboard get/set (the CLI pushes a tiny `app_process` helper because API 35 AOSP dropped `cmd clipboard`) |
 | `statica gms` / `play [PKG]` / `camera` | Play services status, open Play Store, host webcams + guest camera IDs |
 | `statica health` / `record` / `geo` / `net` | Battery, memory, disk / screen recording / GPS / network shaping |
-| `statica smoke --apk F [--apk F2] [--split-dir D]` | Full gate: install → launch → screenshot → UI → logcat |
+| `statica smoke --apk F [--apk F2] [--split-dir D] [--aot]` | Full gate: install → launch → screenshot → UI → logcat |
 | `statica down [--all]` | Stop the device(s) |
 
 `smoke` exits non-zero when install or launch fails, the process dies, a `FATAL EXCEPTION`/`ANR`
@@ -57,11 +58,19 @@ accepts `--json`.
 - Linux x86_64 or arm64 (tested on Debian 13 x86_64 in a container); macOS x86_64/arm64 via HVF
 - The guest ABI follows the host: x86_64 hosts boot x86_64 images, arm64 hosts boot arm64-v8a
 - 4 vCPUs and 8 GB RAM recommended; ~10 GB free disk for SDK + images
+- `up` sizes the guest to the host: half of host RAM (2–8 GiB) and one core less than the host
+  (1–4) unless `--memory`/`--cores` override it
 - `java` 17+ (bootstrap installs OpenJDK 21 via apt when missing)
 - No `/dev/kvm` required — the emulator runs under QEMU TCG
 
 `scripts/bootstrap.sh` installs everything into `$HOME/.statica/sdk`: Android command-line tools,
-platform-tools, emulator, one system image, and build-tools. It is idempotent.
+platform-tools, emulator, one system image, and build-tools. It is idempotent. `bootstrap.sh
+--with-arm64` additionally installs the x86_64 Play image that provides the ARM bridge and verifies
+its `libndk_translation.so` / `abilist` declaration in the root and split property files.
+
+`scripts/statica` runs the CLI without requiring Rust: it uses `STATICA_BIN`, then a local
+`cargo build`, then downloads `statica-<target>` from the latest GitHub release (checksum verified
+when published). The bash fallback `scripts/phone.sh` needs neither.
 
 ## Install
 
@@ -229,10 +238,15 @@ The static marketing site (`web/site/`) is published to
 - **ARM64 compatibility layer on x86_64.** The SDK's x86_64 emulator cannot boot an arm64 guest
   (Google does not ship the aarch64 QEMU for it). `statica up --abi arm64-v8a` on x86_64 therefore
   boots the `google_apis_playstore` x86_64 image, whose `libndk_translation.so` exposes
-  `abilist x86_64,arm64-v8a`. `statica install --abi arm64-v8a` installs and runs real AArch64
-  JNI libraries; `status` reports `arm64=translated` and `doctor` shows the layer. Install the
-  image once with `sdkmanager "system-images;android-35;google_apis_playstore;x86_64"` (or
-  `STATICA_ARM64=1 scripts/bootstrap.sh`). For a real arm64 guest on an x86_64 host, run
+  `abilist x86_64,arm64-v8a`. This is **translation, not a real arm64 phone**: `up` prints a
+  warning, and games, Frida, custom preloaders and prebuilt `/data/local/tmp` arm64 binaries may
+  fail. `statica install --abi arm64-v8a` installs and runs real AArch64 JNI libraries; `status`
+  reports `arm64=translated` and `doctor` shows `arm64 support: translated (...)`. Install the
+  image with `scripts/bootstrap.sh --with-arm64` (or
+  `sdkmanager "system-images;android-35;google_apis_playstore;x86_64"`). `doctor` and
+  `redroid check` report the available paths (`native`, `translated`, `redroid`, `none`); the
+  latter also prints docker/binderfs/binfmt status and whether the configured image carries
+  libndk/libhoudini. For a real arm64 guest on an x86_64 host, run
   `statica redroid up --image redroid/redroid:14.0.0_arm64` (needs Docker, binderfs and qemu
   binfmt) or attach a phone with `statica connect`; translation is correct but slow under TCG.
 - No automated Play Store login. Boot `--image google_apis_playstore` for Play services and the

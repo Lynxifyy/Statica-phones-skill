@@ -59,7 +59,8 @@ ABI, and boot state; `doctor` shows host/SDK readiness.
 
 1. **Bootstrap once.** `scripts/bootstrap.sh` installs a JDK if missing, the Android command-line
    tools, `platform-tools`, `emulator`, one system image, and builds the Rust CLI when `cargo`
-   exists.
+   exists. Add `--with-arm64` on x86_64 to also install and verify the Play image's ARM bridge.
+   Without Rust, `scripts/statica` downloads a prebuilt release instead of building.
 2. **Boot the phone.** `statica up` creates an AVD named `statica-api<API>-<image>-<abi>` on demand,
    fixes its GPU config, launches it headless, waits for `sys.boot_completed`, wakes and unlocks the
    screen, disables animations, suppresses crash dialogs, and checks that the framebuffer is
@@ -116,10 +117,11 @@ uniform. It keeps going after a launch failure so the crash evidence still lands
 | `down [--all]` | Stop device(s) |
 | `wait [--timeout S]` | Block until boot completes |
 | `status` | Devices with Android version, API, ABI, boot flag |
-| `doctor` | SDK, adb, emulator, JDK, host arch, ABI warnings, AVD checks |
+| `doctor` | SDK, adb, emulator, JDK, host arch, acceleration, `arm64 support: native/translated/redroid/none`, redroid docker/binderfs/binfmt, AVD checks |
 | `avds` | List AVDs |
 | `preflight <apk>` | Package/minSdk/ABI checks before install |
-| `install [--pkg P] [--abi A] <apk\|.apks\|.xapk\|.obb\|.mcpack\|dir>...` | Apps, split bundles, OBB data, Minecraft packs; `--abi arm64-v8a` on the Play image |
+| `install [--pkg P] [--abi A] [--aot] <apk\|.apks\|.xapk\|.obb\|.mcpack\|dir>...` | Apps, split bundles, OBB data, Minecraft packs; `--abi arm64-v8a` on the Play image; `--aot` compiles after install |
+| `compile <pkg> [--mode speed\|speed-profile\|quicken]` | AOT-compile an installed app; `speed` cuts startup ANRs on TCG |
 | `uninstall <pkg>` / `clear <pkg>` | Remove an app / wipe its data |
 | `launch <pkg> [--timeout S]` / `stop <pkg>` | Start / force-stop |
 | `intent -a A [-d URI] [-t MIME] [-n PKG/ACT] [--es K V]...` | Deep links and typed intent extras |
@@ -134,7 +136,7 @@ uniform. It keeps going after a launch failure so the crash evidence still lands
 | `wait-text TEXT [--timeout S]` | Wait for text to appear |
 | `dismiss` | Close "isn't responding" dialogs |
 | `logs [--crash] [--pkg P] [--follow] [--since T] [--level E\|W\|I\|D] [--tag T]... [--engine E] [--clear]` | logcat snapshot or live filtered stream |
-| `shell [-t] [--cwd DIR] [--env K=V]... [--session NAME] [cmd...]` / `shell --session NAME --stop` / `run-bin FILE [args...] [--timeout S]` | One-shot shell (JSON exit/stdout/stderr), persistent session (cwd/env/jobs survive calls), interactive PTY, native binary (ELF ABI preflight) |
+| `shell [-t] [--cwd DIR] [--env K=V]... [--session NAME] [cmd...]` / `shell --session NAME --timeout S` / `shell --session NAME --reset [cmd]` / `shell --session NAME --stop` / `run-bin FILE [args...] [--timeout S]` | One-shot shell (JSON exit/stdout/stderr), persistent session (cwd/env/jobs survive calls; explicit timeout, reset a wedged session), interactive PTY, native binary (ELF ABI preflight) |
 | `instrument COMPONENT [--es K V]...` | `am instrument -w` (JUnit/Espresso/UIAutomator) |
 | `caps` / `profile <pkg>` | GLES/Vulkan/ABI/native bridge/display / meminfo + gfxinfo |
 | `forward LOCAL REMOTE` / `reverse REMOTE LOCAL` | adb port forwarding |
@@ -152,10 +154,10 @@ uniform. It keeps going after a launch failure so the crash evidence still lands
 | `sync LOCAL REMOTE [--watch] [--interval S]` | Push now, then changed files on a timer; shared-folder loop for games/scripts |
 | `keymap FILE [--press KEY\|--list]` | Keyboard-to-touch bindings (`tap/longpress/swipe/key/text`, `%` coordinates) |
 | `pool up N\|down\|status [--base-port P] [--allow-slow]` | Multi-emulator orchestration; one TCG guest at a time unless forced |
-| `redroid up\|down\|status\|check [IMAGE] [PORT]` | Redroid over Docker/adb; `--name NAME --gpu host\|guest --width N --height N --dpi N --fps N`; persistent `/data` |
+| `redroid up\|down\|status\|check [IMAGE] [PORT]` | Redroid over Docker/adb; `--name NAME --gpu host\|guest --width N --height N --dpi N --fps N`; persistent `/data`; `check` prints docker/binderfs/binfmt and the image's libndk/libhoudini |
 | `inputs` / `trace [--seconds N] [cats...]` | Input devices + MT caps / atrace capture |
 | `simpleperf <pkg> [--seconds N]` / `strace <pkg> [--seconds N]` | Native CPU profile / syscall trace |
-| `smoke --apk F [--apk F2] [--split-dir D] [--pkg P] [--out D] [--dwell S] [--launch-timeout S] [--ui-timeout S] [--action CMD]...` | Evidence gate |
+| `smoke --apk F [--apk F2] [--split-dir D] [--pkg P] [--out D] [--dwell S] [--launch-timeout S] [--ui-timeout S] [--action CMD]... [--aot]` | Evidence gate |
 | `bench [--iterations N]` | Latency of adb operations on this host |
 
 Every command accepts `--json` for machine-readable output, and `--port N` / `--serial S` to pick a
@@ -228,11 +230,16 @@ claim of one as false for this environment. `statica bench` reproduces these num
   remove stale AVDs with `avdmanager delete avd -n <name>`.
 - **Play image is heavy but is the ARM64 compatibility layer on x86_64.** `up --abi arm64-v8a`
   selects `google_apis_playstore` x86_64 automatically; it exposes `abilist x86_64,arm64-v8a` and
-  `libndk_translation.so`. `gms` reports Play services and `play` opens the Store, but sign-in is
-  manual. Real arm64 JNI code runs translated (slow under TCG; KVM/real hardware for games).
-  The image boots in ~15 min here and can ANR under TCG; use `default` for ordinary app tests.
-  If the image is missing: `sdkmanager "system-images;android-35;google_apis_playstore;x86_64"`.
-  On an arm64 host the default is already `google_apis`/`arm64-v8a` and no bridge is involved.
+  `libndk_translation.so`. This is translation, not a real arm64 phone: `up` warns, and games,
+  Frida, custom preloaders and prebuilt `/data/local/tmp` arm64 binaries may fail. `gms` reports
+  Play services and `play` opens the Store, but sign-in is manual. Real arm64 JNI code runs
+  translated (slow under TCG; KVM/real hardware for games). The image boots in ~15 min here and
+  can ANR under TCG; use `default` for ordinary app tests. Install it with
+  `scripts/bootstrap.sh --with-arm64` (or
+  `sdkmanager "system-images;android-35;google_apis_playstore;x86_64"`). `doctor` prints
+  `arm64 support: native|translated|redroid|none`; `redroid check` adds docker/binderfs/binfmt and
+  whether the configured image carries libndk/libhoudini. On an arm64 host the default is already
+  `google_apis`/`arm64-v8a` and no bridge is involved.
 - **No real telephony/SMS/camera/NFC.** Emulated GPS and network shaping are available (`geo`,
   `net`); `camera` shows host webcams and guest IDs; use `--camera-back virtualscene` or `webcam0`.
 - **Bluetooth is off by default** because the emulated BT stack SIGABRTs under TCG; `--bluetooth`
@@ -267,7 +274,10 @@ licensed APK), hardware NFC/camera capture, `aosp_atd` rendering.
   QEMU, plus what is not feasible.
 - **`references/troubleshooting.md`** — failure modes (offline device, black screen, ANR dialogs,
   no matching ABIs, disk pressure, snapshot errors) and their fixes.
-- **`scripts/bootstrap.sh`** — idempotent SDK install plus CLI build.
-- **`scripts/statica`** — Rust CLI wrapper (builds on first use).
-- **`scripts/phone.sh`** — original bash lifecycle (subset of commands), no Rust needed.
+- **`scripts/bootstrap.sh`** — idempotent SDK install plus CLI build; `--with-arm64` adds the
+  x86_64 Play image (ARM bridge) and verifies its build.prop/abilist.
+- **`scripts/statica`** — CLI wrapper: `STATICA_BIN`, then `cargo build`, then a prebuilt
+  release binary (checksum verified when published), so Rust is not required.
+- **`scripts/phone.sh`** — original bash lifecycle, no Rust needed; includes `pull`, `push`,
+  `forward`, `reverse`, `doctor`, `dismiss`, and `compile-speed`.
 - **`tests/make-fixtures.sh`** — builds `hello.apk`, `crash.apk`, and (with `aarch64-linux-gnu-gcc`) `arm64.apk`, a real AArch64 JNI fixture for the translation layer.
