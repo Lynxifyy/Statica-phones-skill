@@ -231,4 +231,14 @@ mod tests {
         assert!(snapshot_fs_ok("ext4"));
         assert!(snapshot_fs_ok("tmpfs"));
     }
+
+    #[test]
+    fn json_strings_stay_parseable() {
+        assert_eq!(jstr("plain"), "\"plain\"");
+        assert_eq!(jstr("a\"b\\c"), "\"a\\\"b\\\\c\"");
+        assert_eq!(jstr("line\nnext\r\tend"), "\"line\\nnext\\r\\tend\"");
+        assert_eq!(jstr("\u{1}"), "\"\\u0001\"");
+        // UTF-8 passes through unchanged; JSON parsers accept it.
+        assert_eq!(jstr("héllo 世界"), "\"héllo 世界\"");
+    }
 }

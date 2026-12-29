@@ -79,6 +79,53 @@ pub const GPU_MODES: &[&str] = &[
     "off",
 ];
 
+/// Sentinel accepted by `--gpu`: resolved against the host before launch.
+pub const GPU_AUTO: &str = "auto";
+
+/// All `--gpu` values, including the `auto` sentinel.
+pub fn gpu_choices() -> Vec<&'static str> {
+    let mut out = vec![GPU_AUTO];
+    out.extend_from_slice(GPU_MODES);
+    out
+}
+
+pub fn gpu_valid(mode: &str) -> bool {
+    mode == GPU_AUTO || GPU_MODES.contains(&mode)
+}
+
+fn render_node_usable() -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/dri/renderD128")
+        .is_ok()
+}
+
+/// Pure decision so `doctor` and tests agree with `up`.
+fn gpu_plan(dri: bool) -> (&'static str, &'static str) {
+    if dri {
+        (
+            "host",
+            "auto: /dev/dri/renderD128 is readable/writable, using the host GPU",
+        )
+    } else {
+        (
+            "swiftshader_indirect",
+            "auto: no usable /dev/dri/renderD128, using software rendering",
+        )
+    }
+}
+
+/// Resolve `--gpu` to a concrete mode plus a one-line reason for logs/JSON.
+pub fn resolve_gpu(requested: &str) -> (String, String) {
+    if requested == GPU_AUTO {
+        let (mode, reason) = gpu_plan(render_node_usable());
+        (mode.to_string(), reason.to_string())
+    } else {
+        (requested.to_string(), "explicit".to_string())
+    }
+}
+
 pub struct Guest {
     pub api: u32,
     pub image: String,
@@ -515,7 +562,7 @@ pub fn kvm_usable() -> bool {
         .is_ok()
 }
 
-fn accel() -> &'static str {
+pub fn accel() -> &'static str {
     match std::env::var("STATICA_ACCEL").ok().as_deref() {
         Some("on") => "on",
         Some("off") => "off",
@@ -739,6 +786,20 @@ mod tests {
         assert!(GPU_MODES.contains(&DEFAULT_GPU));
         assert!(CAMERA_MODES.contains(&"none"));
         assert!(IMAGE_PRESETS.contains(&default_image()));
+        assert!(gpu_valid(GPU_AUTO));
+        assert!(gpu_choices().contains(&GPU_AUTO));
+    }
+
+    #[test]
+    fn gpu_auto_prefers_host_only_with_a_usable_render_node() {
+        let (mode, why) = gpu_plan(true);
+        assert_eq!(mode, "host");
+        assert!(why.contains("renderD128"), "{why}");
+        let (mode, why) = gpu_plan(false);
+        assert_eq!(mode, "swiftshader_indirect");
+        assert!(why.contains("software"), "{why}");
+        assert_eq!(resolve_gpu("guest").0, "guest");
+        assert_eq!(resolve_gpu("guest").1, "explicit");
     }
 
     #[test]

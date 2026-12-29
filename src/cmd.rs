@@ -56,7 +56,8 @@ pub struct UpOpts {
 pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
     let mut g = Guest::new(o.api, o.image.clone(), o.abi.clone(), o.port);
     g.device = o.device.clone();
-    g.gpu = o.gpu.clone();
+    let (gpu_mode, gpu_reason) = avd::resolve_gpu(&o.gpu);
+    g.gpu = gpu_mode.clone();
     g.audio = o.audio;
     g.camera_back = o.camera_back.clone();
     g.camera_front = o.camera_front.clone();
@@ -65,12 +66,15 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
     g.memory_mb = o.memory;
     g.cores = o.cores;
 
-    if !avd::GPU_MODES.contains(&g.gpu.as_str()) {
+    if !avd::gpu_valid(&o.gpu) {
         return Err(format!(
             "unknown --gpu {:?}; choose one of {}",
-            g.gpu,
-            avd::GPU_MODES.join(", ")
+            o.gpu,
+            avd::gpu_choices().join(", ")
         ));
+    }
+    if o.gpu == avd::GPU_AUTO {
+        log(&format!("gpu auto: {gpu_mode} ({gpu_reason})"));
     }
     if !avd::CAMERA_MODES.contains(&g.camera_back.as_str()) {
         return Err(format!(
@@ -133,11 +137,13 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
             ctx.emit(
                 &g.serial(),
                 &format!(
-                    "{{\"serial\":{},\"booted\":true,\"reused\":true,\"abi\":{},\"requested_abi\":{},\"translation\":{}}}",
+                    "{{\"serial\":{},\"booted\":true,\"reused\":true,\"abi\":{},\"requested_abi\":{},\"translation\":{},\"gpu\":{},\"gpu_reason\":{}}}",
                     jstr(&g.serial()),
                     jstr(&g.abi),
                     jstr(&g.requested_abi),
-                    g.translation
+                    g.translation,
+                    jstr(&g.gpu),
+                    jstr(&gpu_reason)
                 ),
             );
             return Ok(());
@@ -149,11 +155,13 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
             ctx.emit(
                 &g.serial(),
                 &format!(
-                    "{{\"serial\":{},\"booted\":true,\"reused\":true,\"abi\":{},\"requested_abi\":{},\"translation\":{}}}",
+                    "{{\"serial\":{},\"booted\":true,\"reused\":true,\"abi\":{},\"requested_abi\":{},\"translation\":{},\"gpu\":{},\"gpu_reason\":{}}}",
                     jstr(&g.serial()),
                     jstr(&g.abi),
                     jstr(&g.requested_abi),
-                    g.translation
+                    g.translation,
+                    jstr(&g.gpu),
+                    jstr(&gpu_reason)
                 ),
             );
             return Ok(());
@@ -166,6 +174,10 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
         }
     }
     avd::ensure_avd(&g)?;
+    if avd::accel() == "off" {
+        log("TCG (no usable /dev/kvm): large debug APKs start slowly on the interpreter; \
+             use `statica install --aot` or `statica compile <pkg> --mode speed` to avoid startup ANRs");
+    }
     adb::warm_server();
     let snapshots_ok = util::snapshots_supported_at(&g.snapshot_dir());
     let snapshot_ready = o.snapshot && snapshots_ok && g.snapshot_dir().is_dir();
@@ -235,7 +247,7 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
     ctx.emit(
         &g.serial(),
         &format!(
-            "{{\"serial\":{},\"booted\":true,\"reused\":false,\"boot_seconds\":{},\"wall_seconds\":{},\"android\":{},\"sdk\":{},\"abi\":{},\"requested_abi\":{},\"translation\":{},\"abilist\":{},\"snapshot\":{},\"display_live\":{}}}",
+            "{{\"serial\":{},\"booted\":true,\"reused\":false,\"boot_seconds\":{},\"wall_seconds\":{},\"android\":{},\"sdk\":{},\"abi\":{},\"requested_abi\":{},\"translation\":{},\"arm64\":{},\"native_bridge\":{},\"abilist\":{},\"snapshot\":{},\"display_live\":{},\"gpu\":{},\"gpu_reason\":{},\"accel\":{}}}",
             jstr(&g.serial()),
             secs,
             started.elapsed().as_secs(),
@@ -244,9 +256,14 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
             jstr(&props.abi),
             jstr(&g.requested_abi),
             g.translation,
+            jstr(adb::arm64_mode(&props.abi, &props.abilist, &props.native_bridge)),
+            jstr(&props.native_bridge),
             jstr(&props.abilist),
             snapshot_ready,
-            display.as_ref().map(|d| d.live()).unwrap_or(false)
+            display.as_ref().map(|d| d.live()).unwrap_or(false),
+            jstr(&g.gpu),
+            jstr(&gpu_reason),
+            jstr(avd::accel())
         ),
     );
     Ok(())
@@ -399,6 +416,7 @@ pub fn status(ctx: &Ctx) -> Result<(), String> {
         let mut sdk = String::new();
         let mut abi = String::new();
         let mut abilist = String::new();
+        let mut bridge = String::new();
         let mut boot = String::new();
         if d.state == "device" {
             if let Ok(a) = Adb::new(&d.serial) {
@@ -407,12 +425,14 @@ pub fn status(ctx: &Ctx) -> Result<(), String> {
                 sdk = p.sdk;
                 abi = p.abi;
                 abilist = p.abilist;
+                bridge = p.native_bridge;
                 boot = p.boot_completed;
             }
         }
         let booted = boot == "1";
-        let translated = abi.starts_with("x86")
-            && abilist.split(',').any(|a| a.trim() == "arm64-v8a");
+        // `native`, `translated` (libndk/libhoudini) or `unsupported`.
+        let arm64 = adb::arm64_mode(&abi, &abilist, &bridge);
+        let translated = arm64 == "translated";
         rows.push(format!(
             "{}  state={}  android={}  api={}  abi={}  arm64={}  booted={}",
             d.serial,
@@ -420,17 +440,19 @@ pub fn status(ctx: &Ctx) -> Result<(), String> {
             if release.is_empty() { "-" } else { &release },
             if sdk.is_empty() { "-" } else { &sdk },
             if abi.is_empty() { "-" } else { &abi },
-            if translated { "translated" } else { "native" },
+            arm64,
             booted
         ));
         json.push(format!(
-            "{{\"serial\":{},\"state\":{},\"android\":{},\"sdk\":{},\"abi\":{},\"abilist\":{},\"translation\":{},\"booted\":{}}}",
+            "{{\"serial\":{},\"state\":{},\"android\":{},\"sdk\":{},\"abi\":{},\"abilist\":{},\"native_bridge\":{},\"arm64\":{},\"translation\":{},\"booted\":{}}}",
             jstr(&d.serial),
             jstr(&d.state),
             jstr(&release),
             jstr(&sdk),
             jstr(&abi),
             jstr(&abilist),
+            jstr(&bridge),
+            jstr(arm64),
             translated,
             booted
         ));
@@ -775,12 +797,13 @@ pub fn install(
                 if pkg.is_empty() { String::new() } else { format!(" ({pkg})") }
             ),
             &format!(
-                "{{\"installed\":{},\"package\":{},\"ms\":{},\"obbs\":{},\"packs\":{}}}",
+                "{{\"installed\":{},\"package\":{},\"ms\":{},\"obbs\":{},\"packs\":{},\"aot\":{}}}",
                 plan.apks.len(),
                 jstr(&pkg),
                 ms,
                 obbs,
-                imports
+                imports,
+                aot
             ),
         );
         Ok(())
@@ -1694,9 +1717,56 @@ fn field(line: &str, key: &str) -> String {
     String::new()
 }
 
+fn apk_native_profile(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+    let entries = crate::zip::entries(path)?;
+    Ok((
+        crate::zip::lib_abis(&entries),
+        crate::zip::risk_signals(&entries),
+    ))
+}
+
+fn arm64_only(abis: &[String]) -> bool {
+    !abis.is_empty() && abis.iter().all(|a| a == "arm64-v8a")
+}
+
 pub fn preflight(ctx: &Ctx, apk: &str) -> Result<(), String> {
     let path = PathBuf::from(apk);
-    let info = apk_info(&path)?;
+    let profile = apk_native_profile(&path);
+    let mut early_warnings = Vec::new();
+    let aapt_ok = aapt2().is_ok();
+    let (zip_abis, risk_signals) = match profile {
+        Ok(v) => v,
+        Err(e) if aapt_ok => {
+            early_warnings.push(format!(
+                "could not inspect the APK zip ({e}); ABI checks use aapt2 output only"
+            ));
+            (Vec::new(), Vec::new())
+        }
+        Err(e) => return Err(e),
+    };
+    let info = if aapt_ok {
+        apk_info(&path)?
+    } else {
+        early_warnings.push(
+            "aapt2 is unavailable (run scripts/bootstrap.sh); package/minSdk and the launcher are unknown, ABI checks below come from the APK's lib/ directory"
+                .to_string(),
+        );
+        ApkInfo {
+            package: String::new(),
+            version_code: String::new(),
+            version_name: String::new(),
+            min_sdk: String::new(),
+            target_sdk: String::new(),
+            abis: Vec::new(),
+            launchable: String::new(),
+        }
+    };
+    let mut apk_abis = info.abis.clone();
+    for abi in &zip_abis {
+        if !apk_abis.contains(abi) {
+            apk_abis.push(abi.clone());
+        }
+    }
     let adb = ctx.adb().ok();
     let props = adb.as_ref().map(|a| a.props());
     let device_sdk: u32 = props
@@ -1707,7 +1777,12 @@ pub fn preflight(ctx: &Ctx, apk: &str) -> Result<(), String> {
         .as_ref()
         .map(|p| p.abilist.split(',').map(|s| s.trim().to_string()).collect())
         .unwrap_or_default();
+    let arm64 = props
+        .as_ref()
+        .map(|p| adb::arm64_mode(&p.abi, &p.abilist, &p.native_bridge))
+        .unwrap_or("unknown");
     let mut problems = Vec::new();
+    let mut warnings = early_warnings;
     if device_sdk > 0 {
         if let Ok(min) = info.min_sdk.parse::<u32>() {
             if min > device_sdk {
@@ -1717,18 +1792,36 @@ pub fn preflight(ctx: &Ctx, apk: &str) -> Result<(), String> {
             }
         }
     }
-    if !info.abis.is_empty() && !device_abis.is_empty() {
-        let ok = info.abis.iter().any(|a| device_abis.contains(a));
+    if !apk_abis.is_empty() && !device_abis.is_empty() {
+        let ok = apk_abis.iter().any(|a| device_abis.contains(a));
         if !ok {
             problems.push(format!(
                 "APK ships {:?} but device supports {:?}; install will fail with INSTALL_FAILED_NO_MATCHING_ABIS",
-                info.abis, device_abis
+                apk_abis, device_abis
             ));
         }
     }
+    if arm64 == "translated" && arm64_only(&apk_abis) {
+        let mut w = String::from(
+            "APK is arm64-v8a only and this guest runs it through libndk/libhoudini translation, not an arm64 CPU; normal apps often work, but heavy native engines, anti-cheat and custom preloaders may crash or hang. A physical arm64 phone (`connect`) or an arm64 Redroid image is the reliable path.",
+        );
+        if !risk_signals.is_empty() {
+            w.push_str(&format!(
+                " Translation is especially likely to fail here: the APK ships preloader/Frida sidecars ({}).",
+                risk_signals.join(", ")
+            ));
+        }
+        warnings.push(w);
+    }
+    let translation_risk = arm64 == "translated" && arm64_only(&apk_abis);
+    let pkg_label = if info.package.is_empty() {
+        "-".to_string()
+    } else {
+        info.package.clone()
+    };
     let human = format!(
-        "package: {}\nversion: {}\nminSdk: {}\ntargetSdk: {}\nnative ABIs: {}\nlaunchable: {}\ndevice API: {}\ndevice ABIs: {}\n{}",
-        info.package,
+        "package: {}\nversion: {}\nminSdk: {}\ntargetSdk: {}\nnative ABIs: {}\nnative libraries: {}\nlaunchable: {}\ndevice API: {}\ndevice ABIs: {}\ndevice arm64: {}\n{}",
+        pkg_label,
         match (info.version_name.is_empty(), info.version_code.is_empty()) {
             (true, true) => "unversioned".to_string(),
             (false, true) => info.version_name.clone(),
@@ -1737,26 +1830,42 @@ pub fn preflight(ctx: &Ctx, apk: &str) -> Result<(), String> {
         },
         if info.min_sdk.is_empty() { "-" } else { &info.min_sdk },
         if info.target_sdk.is_empty() { "-" } else { &info.target_sdk },
-        if info.abis.is_empty() { "none (pure Java/Kotlin)".to_string() } else { info.abis.join(", ") },
+        if apk_abis.is_empty() { "none (pure Java/Kotlin)".to_string() } else { apk_abis.join(", ") },
+        if zip_abis.is_empty() { "none listed in lib/".to_string() } else { zip_abis.join(", ") },
         if info.launchable.is_empty() { "-" } else { &info.launchable },
         if device_sdk == 0 { "unknown (no device)".to_string() } else { device_sdk.to_string() },
         if device_abis.is_empty() { "unknown".to_string() } else { device_abis.join(",") },
-        if problems.is_empty() { "OK: installable".to_string() } else { format!("PROBLEMS:\n- {}", problems.join("\n- ")) }
+        arm64,
+        match (problems.is_empty(), warnings.is_empty()) {
+            (true, true) => "OK: installable".to_string(),
+            (false, _) => format!(
+                "PROBLEMS:\n- {}{}",
+                problems.join("\n- "),
+                if warnings.is_empty() { String::new() } else { format!("\nWARNINGS:\n- {}", warnings.join("\n- ")) }
+            ),
+            (true, false) => format!("OK: installable\nWARNINGS:\n- {}", warnings.join("\n- ")),
+        }
     );
     ctx.emit(
         &human,
         &format!(
-            "{{\"package\":{},\"versionCode\":{},\"versionName\":{},\"minSdk\":{},\"targetSdk\":{},\"abis\":[{}],\"launchable\":{},\"deviceSdk\":{},\"deviceAbis\":[{}],\"problems\":[{}]}}",
+            "{{\"package\":{},\"aapt\":{},\"versionCode\":{},\"versionName\":{},\"minSdk\":{},\"targetSdk\":{},\"abis\":[{}],\"libAbis\":[{}],\"riskSignals\":[{}],\"launchable\":{},\"deviceSdk\":{},\"deviceAbis\":[{}],\"deviceArm64\":{},\"translationRisk\":{},\"problems\":[{}],\"warnings\":[{}]}}",
             jstr(&info.package),
+            aapt_ok,
             jstr(&info.version_code),
             jstr(&info.version_name),
             jstr(&info.min_sdk),
             jstr(&info.target_sdk),
-            info.abis.iter().map(|a| jstr(a)).collect::<Vec<_>>().join(","),
+            apk_abis.iter().map(|a| jstr(a)).collect::<Vec<_>>().join(","),
+            zip_abis.iter().map(|a| jstr(a)).collect::<Vec<_>>().join(","),
+            risk_signals.iter().map(|a| jstr(a)).collect::<Vec<_>>().join(","),
             jstr(&info.launchable),
             device_sdk,
             device_abis.iter().map(|a| jstr(a)).collect::<Vec<_>>().join(","),
-            problems.iter().map(|p| jstr(p)).collect::<Vec<_>>().join(",")
+            jstr(arm64),
+            translation_risk,
+            problems.iter().map(|p| jstr(p)).collect::<Vec<_>>().join(","),
+            warnings.iter().map(|p| jstr(p)).collect::<Vec<_>>().join(",")
         ),
     );
     if problems.is_empty() {
@@ -1764,6 +1873,146 @@ pub fn preflight(ctx: &Ctx, apk: &str) -> Result<(), String> {
     } else {
         Err(problems.join("; "))
     }
+}
+
+/// One command that gathers the evidence an agent normally collects with six
+/// separate adb calls. Files are written even when one capture fails.
+pub fn bugreport(ctx: &Ctx, pkg: &str, out: &Path, ui_timeout: u64) -> Result<(), String> {
+    if pkg.is_empty()
+        || !pkg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(format!("invalid package name {pkg:?}"));
+    }
+    let adb = ctx.adb()?;
+    if !adb.alive() {
+        return Err(format!("{} is offline; run `statica up`", ctx.serial));
+    }
+    util::ensure_dir(out)?;
+    let started = Instant::now();
+    let props = adb.props();
+    let pid = adb.pid_of(pkg);
+    let focused = adb
+        .sh_try("dumpsys window")
+        .map(|d| {
+            d.lines()
+                .filter(|l| l.contains("mCurrentFocus") || l.contains("mFocusedApp"))
+                .map(|l| l.trim().to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let gfx = adb.sh_try(&format!("dumpsys gfxinfo {}", shq(pkg))).unwrap_or_default();
+    let mem = adb.sh_try(&format!("dumpsys meminfo {}", shq(pkg))).unwrap_or_default();
+    let frames = frames_rendered(&adb, pkg);
+    let raw = adb
+        .out(&["logcat", "-d", "-v", "threadtime"])
+        .unwrap_or_default();
+    let filtered: String = raw
+        .lines()
+        .filter(|l| {
+            l.contains(pkg)
+                || l.contains("FATAL EXCEPTION")
+                || l.contains("ANR in")
+                || l.contains("Fatal signal")
+                || l.contains("am_crash")
+                || l.contains("am_anr")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let crashes = crash_blocks(&raw, pkg);
+    let crash_text = crashes.join("\n\n");
+    let ui = ui_dump(&adb, Duration::from_secs(ui_timeout.max(5)))
+        .map(|(xml, _)| ui::render(&ui::parse(&xml)))
+        .unwrap_or_default();
+    let screenshot = adb
+        .exec_out(&["exec-out", "screencap", "-p"])
+        .ok()
+        .filter(|b| b.len() > 1024 && b.starts_with(&[0x89, b'P', b'N', b'G']));
+
+    let device_text = format!(
+        "serial: {}\nandroid: {}\napi: {}\nabi: {}\nabilist: {}\nnative bridge: {}\narm64: {}\npid: {}\nframes rendered: {}\n\n{}",
+        ctx.serial,
+        if props.release.is_empty() { "-" } else { &props.release },
+        if props.sdk.is_empty() { "-" } else { &props.sdk },
+        if props.abi.is_empty() { "-" } else { &props.abi },
+        if props.abilist.is_empty() { "-" } else { &props.abilist },
+        if props.native_bridge.is_empty() { "-" } else { &props.native_bridge },
+        adb::arm64_mode(&props.abi, &props.abilist, &props.native_bridge),
+        pid.as_deref().unwrap_or("not running"),
+        frames,
+        focused,
+    );
+    let mut files: Vec<String> = Vec::new();
+    for (name, body) in [
+        ("device.txt", device_text.as_bytes()),
+        ("focused_window.txt", focused.as_bytes()),
+        ("gfxinfo.txt", gfx.as_bytes()),
+        ("meminfo.txt", mem.as_bytes()),
+        ("logcat.txt", filtered.as_bytes()),
+        ("crashes.txt", crash_text.as_bytes()),
+        ("ui.txt", ui.as_bytes()),
+    ] {
+        fs::write(out.join(name), body).map_err(|e| format!("write {}: {e}", out.join(name).display()))?;
+        files.push(name.to_string());
+    }
+    if let Some(png) = &screenshot {
+        fs::write(out.join("screenshot.png"), png)
+            .map_err(|e| format!("write {}: {e}", out.join("screenshot.png").display()))?;
+        files.push("screenshot.png".to_string());
+    } else {
+        log("warning: screenshot capture failed; the report has no screenshot.png");
+    }
+    let summary = format!(
+        "package: {pkg}
+serial: {}
+pid: {}
+frames rendered: {frames}
+focused: {}
+crashes: {}
+screenshot: {}
+ui tree: {}
+
+files: {}
+",
+        ctx.serial,
+        pid.as_deref().unwrap_or("not running"),
+        if focused.is_empty() { "unknown" } else { focused.trim() },
+        crashes.len(),
+        if screenshot.is_some() { "screenshot.png" } else { "unavailable" },
+        if ui.is_empty() { "unavailable" } else { "ui.txt" },
+        files.join(", ")
+    );
+    fs::write(out.join("summary.txt"), &summary)
+        .map_err(|e| format!("write {}: {e}", out.join("summary.txt").display()))?;
+    files.push("summary.txt".to_string());
+
+    let ms = started.elapsed().as_millis();
+    let human = format!(
+        "bugreport for {pkg} -> {} ({} files, {ms}ms)\n{}",
+        out.display(),
+        files.len(),
+        summary
+    );
+    ctx.emit(
+        &human,
+        &format!(
+            "{{\"package\":{},\"out\":{},\"serial\":{},\"pid\":{},\"frames\":{},\"focused\":{},\"crashes\":{},\"screenshot\":{},\"ui\":{},\"files\":[{}],\"duration_ms\":{}}}",
+            jstr(pkg),
+            jstr(&out.display().to_string()),
+            jstr(&ctx.serial),
+            jstr(pid.as_deref().unwrap_or("")),
+            frames,
+            jstr(&focused),
+            crashes.len(),
+            screenshot.is_some(),
+            !ui.is_empty(),
+            files.iter().map(|f| jstr(f)).collect::<Vec<_>>().join(","),
+            ms
+        ),
+    );
+    Ok(())
 }
 
 pub struct SmokeOpts {
@@ -1902,7 +2151,26 @@ pub fn smoke(ctx: &Ctx, o: &SmokeOpts) -> Result<(), String> {
         if ok { "PASS" } else { "FAIL" }
     ));
     let _ = fs::write(&report, &md);
-    print!("{md}");
+    if !ctx.json {
+        print!("{md}");
+    }
+    ctx.emit(
+        "",
+        &format!(
+            "{{\"package\":{},\"pass\":{},\"report\":{},\"installError\":{},\"launchError\":{},\"pid\":{},\"frames\":{},\"screenshot\":{},\"displayLive\":{},\"crashBlocks\":{},\"aot\":{}}}",
+            jstr(&package),
+            ok,
+            jstr(&report.display().to_string()),
+            jstr(install_err.as_deref().unwrap_or("")),
+            jstr(launch_err.as_deref().unwrap_or("")),
+            jstr(pid.as_deref().unwrap_or("")),
+            frames,
+            shot_ok,
+            live,
+            crashes.len(),
+            o.aot
+        ),
+    );
 
     if !live {
         log("screen is uniform/black: the guest never composed a frame");
@@ -3055,6 +3323,20 @@ pub fn doctor(ctx: &Ctx) -> Result<(), String> {
         format!("none (host arch {host} has no matching Android system images)")
     };
     lines.push(format!("arm64 support: {arm64}"));
+    let guest = ctx.adb().ok().filter(|a| a.alive()).map(|a| a.props());
+    if let Some(p) = &guest {
+        let mode = adb::arm64_mode(&p.abi, &p.abilist, &p.native_bridge);
+        lines.push(format!(
+            "guest: api {}  abi {}  arm64 {}  abilist {}  bridge {}",
+            if p.sdk.is_empty() { "-" } else { &p.sdk },
+            if p.abi.is_empty() { "-" } else { &p.abi },
+            mode,
+            if p.abilist.is_empty() { "-" } else { &p.abilist },
+            if p.native_bridge.is_empty() { "-" } else { &p.native_bridge }
+        ));
+    }
+    let (gpu_auto, gpu_reason) = avd::resolve_gpu(avd::GPU_AUTO);
+    lines.push(format!("gpu auto: {gpu_auto} ({gpu_reason})"));
     // Warn about AVDs this host's emulator cannot execute natively.
     for name in &avds {
         if let Some(abi) = avd::avd_abi(name) {
@@ -3073,7 +3355,7 @@ pub fn doctor(ctx: &Ctx) -> Result<(), String> {
         warnings.push("no SDK emulator: local guests cannot start; `statica connect` still works".to_string());
     }
     if !hvf && !kvm && emu_ok {
-        warnings.push("no usable /dev/kvm: guests run under TCG (slow, 4-7 min cold boot)".to_string());
+        warnings.push("no usable /dev/kvm: guests run under TCG (slow, 4-7 min cold boot); use `install --aot` or `compile <pkg> --mode speed` for large debug APKs".to_string());
     }
     if let Some(fs) = util::fs_type(&avd::avd_home()) {
         if fs == "overlay" || fs == "aufs" {
@@ -3100,17 +3382,34 @@ pub fn doctor(ctx: &Ctx) -> Result<(), String> {
         ));
     }
     let human = lines.join("\n");
+    let guest_json = guest
+        .as_ref()
+        .map(|p| {
+            format!(
+                "{{\"api\":{},\"abi\":{},\"abilist\":{},\"native_bridge\":{},\"arm64\":{}}}",
+                jstr(&p.sdk),
+                jstr(&p.abi),
+                jstr(&p.abilist),
+                jstr(&p.native_bridge),
+                jstr(adb::arm64_mode(&p.abi, &p.abilist, &p.native_bridge))
+            )
+        })
+        .unwrap_or_else(|| "null".to_string());
     ctx.emit(
         &human,
         &format!(
-            "{{\"sdk\":{},\"adb\":{},\"emulator\":{},\"java\":{},\"host_arch\":{},\"kvm\":{},\"cpus\":{},\"avds\":[{}],\"warnings\":[{}]}}",
+            "{{\"sdk\":{},\"adb\":{},\"emulator\":{},\"java\":{},\"host_arch\":{},\"kvm\":{},\"accel\":{},\"cpus\":{},\"gpu_auto\":{},\"gpu_reason\":{},\"guest\":{},\"avds\":[{}],\"warnings\":[{}]}}",
             jstr(&sdk.display().to_string()),
             adb_ok,
             emu_ok,
             java.is_some(),
             jstr(host),
             kvm,
+            jstr(avd::accel()),
             cpus,
+            jstr(&gpu_auto),
+            jstr(&gpu_reason),
+            guest_json,
             avds.iter().map(|a| jstr(a)).collect::<Vec<_>>().join(","),
             warnings.iter().map(|w| jstr(w)).collect::<Vec<_>>().join(",")
         ),
@@ -3156,6 +3455,9 @@ fn session_dir() -> PathBuf {
 /// Socket header magic. Older clients sent the length first; the daemon still
 /// accepts that shape and falls back to the 300 s default timeout.
 const SESSION_MAGIC: u32 = 0x5354_4131;
+/// Same frame plus a separated-stdout/stderr reply. Older daemons see this as
+/// an oversized length and drop the connection, so clients fall back cleanly.
+const SESSION_MAGIC_STREAMS: u32 = 0x5354_4132;
 
 fn session_socket(name: &str, serial: &str) -> Result<PathBuf, String> {
     if name.is_empty()
@@ -3196,20 +3498,6 @@ fn write_u32(w: &mut impl Write, n: u32) -> std::io::Result<()> {
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn pump<R: Read + Send + 'static>(mut reader: R, tx: mpsc::Sender<Vec<u8>>) {
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if tx.send(buf[..n].to_vec()).is_err() {
-                    break;
-                }
-            }
-        }
-    }
 }
 
 fn session_connect(name: &str, serial: &str) -> Result<std::os::unix::net::UnixStream, String> {
@@ -3329,41 +3617,261 @@ fn session_run(
     full.push_str(cmd);
     let timeout_secs = timeout_secs.clamp(1, 86_400);
     let mut stream = session_connect(name, &ctx.serial)?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(timeout_secs + 5)))
-        .map_err(|e| format!("session timeout: {e}"))?;
-    let bytes = full.as_bytes();
-    write_u32(&mut stream, SESSION_MAGIC).map_err(|e| format!("session write: {e}"))?;
-    write_u32(&mut stream, bytes.len() as u32).map_err(|e| format!("session write: {e}"))?;
-    write_u32(&mut stream, timeout_secs as u32).map_err(|e| format!("session write: {e}"))?;
-    stream.write_all(bytes).map_err(|e| format!("session write: {e}"))?;
-    let code = read_u32(&mut stream).map_err(|e| format!("session read: {e}"))? as i32;
-    let len = read_u32(&mut stream).map_err(|e| format!("session read: {e}"))? as usize;
-    let mut out = vec![0u8; len];
-    stream
-        .read_exact(&mut out)
-        .map_err(|e| format!("session read: {e}"))?;
-    let text = String::from_utf8_lossy(&out);
+    let started = Instant::now();
+    let (code, out, err) = session_exchange(&mut stream, &full, timeout_secs, ctx.json)?;
+    let ms = started.elapsed().as_millis();
     if ctx.json {
         ctx.emit(
             "",
             &format!(
-                "{{\"session\":{},\"exit\":{code},\"output\":{}}}",
+                "{{\"session\":{},\"exit\":{code},\"stdout\":{},\"stderr\":{},\"duration_ms\":{ms}}}",
                 jstr(name),
-                jstr(&text)
+                jstr(&out),
+                jstr(&err)
             ),
         );
     } else {
-        print!("{text}");
+        print!("{out}");
+        eprint!("{err}");
+    }
+    if code == SESSION_TIMEOUT_CODE {
+        return Err(format!(
+            "session {name} timed out after {timeout_secs}s and was restarted; rerun the command"
+        ));
     }
     if code != 0 {
-        return Err(format!("session {name} command exited with {code}"));
+        let detail = if err.trim().is_empty() {
+            format!("command exited with {code}")
+        } else {
+            err.trim().to_string()
+        };
+        return Err(format!("session {name}: {detail}"));
     }
     Ok(())
 }
 
+/// Exit code the daemon reports when it had to restart the guest shell.
+const SESSION_TIMEOUT_CODE: i32 = -1;
+
+#[derive(Clone, Copy)]
+enum SessionStream {
+    Out,
+    Err,
+}
+
+struct SessionRequest {
+    cmd: Vec<u8>,
+    timeout: u64,
+    separated: bool,
+}
+
+struct SessionRun {
+    code: i32,
+    out: Vec<u8>,
+    err: Vec<u8>,
+    /// stdout+stderr in arrival order, for clients on the legacy protocol.
+    merged: Vec<u8>,
+    timed_out: bool,
+}
+
+fn pump<R: Read + Send + 'static>(
+    mut reader: R,
+    tx: mpsc::Sender<(SessionStream, Vec<u8>)>,
+    stream: SessionStream,
+) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if tx.send((stream, buf[..n].to_vec())).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn read_blob(r: &mut impl Read) -> std::io::Result<Vec<u8>> {
+    let len = read_u32(r)? as usize;
+    if len > 8 * 1024 * 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "session frame too large",
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn write_blob(w: &mut impl Write, body: &[u8]) -> std::io::Result<()> {
+    write_u32(w, body.len() as u32)?;
+    w.write_all(body)
+}
+
+/// `None` means the client asked the daemon to stop. A frame that starts with
+/// a small number is the pre-magic client shape (length first, 300 s timeout).
+fn read_request(r: &mut impl Read) -> std::io::Result<Option<SessionRequest>> {
+    let first = match read_u32(r) {
+        Ok(0) => return Ok(None),
+        Ok(n) => n,
+        Err(e) => return Err(e),
+    };
+    let (len, timeout, separated) = match first {
+        SESSION_MAGIC => (read_u32(r)?, read_u32(r)? as u64, false),
+        SESSION_MAGIC_STREAMS => (read_u32(r)?, read_u32(r)? as u64, true),
+        legacy => (legacy, 300, false),
+    };
+    if len as usize > 1_000_000 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "session command too large",
+        ));
+    }
+    let mut cmd = vec![0u8; len as usize];
+    r.read_exact(&mut cmd)?;
+    Ok(Some(SessionRequest {
+        cmd,
+        timeout: timeout.clamp(1, 86_400),
+        separated,
+    }))
+}
+
+fn write_reply(w: &mut impl Write, run: &SessionRun, separated: bool) -> std::io::Result<()> {
+    write_u32(w, run.code as u32)?;
+    if separated {
+        write_blob(w, &run.out)?;
+        write_blob(w, &run.err)?;
+    } else {
+        write_blob(w, &run.merged)?;
+    }
+    Ok(())
+}
+
+fn session_exchange(
+    stream: &mut std::os::unix::net::UnixStream,
+    cmd: &str,
+    timeout_secs: u64,
+    separated: bool,
+) -> Result<(i32, String, String), String> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(timeout_secs + 5)))
+        .map_err(|e| format!("session timeout: {e}"))?;
+    let magic = if separated {
+        SESSION_MAGIC_STREAMS
+    } else {
+        SESSION_MAGIC
+    };
+    write_u32(stream, magic).map_err(|e| format!("session write: {e}"))?;
+    write_u32(stream, cmd.len() as u32).map_err(|e| format!("session write: {e}"))?;
+    write_u32(stream, timeout_secs as u32).map_err(|e| format!("session write: {e}"))?;
+    stream
+        .write_all(cmd.as_bytes())
+        .map_err(|e| format!("session write: {e}"))?;
+    let code = read_u32(stream).map_err(|e| format!("session read: {e}"))? as i32;
+    let out = read_blob(stream).map_err(|e| format!("session read: {e}"))?;
+    let err = if separated {
+        read_blob(stream).map_err(|e| format!("session read: {e}"))?
+    } else {
+        Vec::new()
+    };
+    Ok((
+        code,
+        String::from_utf8_lossy(&out).to_string(),
+        String::from_utf8_lossy(&err).to_string(),
+    ))
+}
+
+/// Drop the daemon's marker and the pty echo of the command itself.
+fn clean_session_stream(body: &[u8], cmd_text: &str, drop_echo: bool) -> Vec<u8> {
+    let text = String::from_utf8_lossy(body);
+    let mut lines: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.contains("__STATICA_DONE_") && !l.contains("stty -echo; export PS1"))
+        .collect();
+    if drop_echo {
+        while lines
+            .first()
+            .map(|l| l.trim_end_matches('\r').trim() == cmd_text.trim())
+            .unwrap_or(false)
+        {
+            lines.remove(0);
+        }
+    }
+    lines.join("\n").into_bytes()
+}
+
+fn run_script(
+    stdin: &mut impl Write,
+    rx: &mpsc::Receiver<(SessionStream, Vec<u8>)>,
+    cmd: &[u8],
+    timeout_secs: u64,
+    counter: u64,
+) -> SessionRun {
+    let mut run = SessionRun {
+        code: -1,
+        out: Vec::new(),
+        err: Vec::new(),
+        merged: Vec::new(),
+        timed_out: false,
+    };
+    let marker = format!("__STATICA_DONE_{counter}__:");
+    let script = format!(
+        "{}\nprintf '\\n__STATICA_DONE_%s__:%s\\n' \"{counter}\" \"$?\"\n",
+        String::from_utf8_lossy(cmd)
+    );
+    if stdin.write_all(script.as_bytes()).is_err() || stdin.flush().is_err() {
+        run.err = b"guest shell exited".to_vec();
+        run.merged = run.err.clone();
+        return run;
+    }
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok((stream, chunk)) => {
+                run.merged.extend_from_slice(&chunk);
+                match stream {
+                    SessionStream::Out => {
+                        run.out.extend_from_slice(&chunk);
+                        if let Some(pos) = find_bytes(&run.out, marker.as_bytes()) {
+                            let after = &run.out[pos + marker.len()..];
+                            let end = after
+                                .iter()
+                                .position(|&b| b == b'\n' || b == b'\r')
+                                .unwrap_or(after.len());
+                            run.code = String::from_utf8_lossy(&after[..end])
+                                .trim()
+                                .parse::<i32>()
+                                .unwrap_or(1);
+                            run.out.truncate(pos);
+                            break;
+                        }
+                    }
+                    SessionStream::Err => run.err.extend_from_slice(&chunk),
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
+                // Restart the shell rather than leaving it mid-command:
+                // a timed-out guest command would poison later calls.
+                run.timed_out = true;
+                run.err = b"session command timed out; session restarted".to_vec();
+                run.merged = run.err.clone();
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                run.err = b"guest shell exited".to_vec();
+                run.merged = run.err.clone();
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    run
+}
+
 pub fn session_daemon(name: &str, serial: &str) -> Result<(), String> {
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::net::UnixStream;
     let sock = session_socket(name, serial)?;
     if sock.exists() {
         if UnixStream::connect(&sock).is_ok() {
@@ -3371,17 +3879,23 @@ pub fn session_daemon(name: &str, serial: &str) -> Result<(), String> {
         }
         let _ = fs::remove_file(&sock);
     }
-    let listener = UnixListener::bind(&sock).map_err(|e| format!("bind {}: {e}", sock.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
-    }
     let adb = adb::adb_path();
     if !adb.is_file() {
         return Err(format!("adb not found at {}", adb.display()));
     }
-    let mut child = Command::new(&adb)
+    session_daemon_at(&sock, &adb, serial)
+}
+
+fn session_daemon_at(sock: &Path, adb: &Path, serial: &str) -> Result<(), String> {
+    use std::os::unix::net::UnixListener;
+    let listener =
+        UnixListener::bind(sock).map_err(|e| format!("bind {}: {e}", sock.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(sock, fs::Permissions::from_mode(0o600));
+    }
+    let mut child = Command::new(adb)
         .args(["-s", serial, "shell", "-t", "-t"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -3392,10 +3906,10 @@ pub fn session_daemon(name: &str, serial: &str) -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
     if let Some(out) = child.stdout.take() {
         let tx_out = tx.clone();
-        std::thread::spawn(move || pump(out, tx_out));
+        std::thread::spawn(move || pump(out, tx_out, SessionStream::Out));
     }
     if let Some(err) = child.stderr.take() {
-        std::thread::spawn(move || pump(err, tx));
+        std::thread::spawn(move || pump(err, tx, SessionStream::Err));
     }
     let _ = stdin.write_all(b"stty -echo; export PS1=''; unset PROMPT_COMMAND\n");
     let _ = stdin.flush();
@@ -3413,100 +3927,36 @@ pub fn session_daemon(name: &str, serial: &str) -> Result<(), String> {
         };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
         loop {
-            let first = match read_u32(&mut stream) {
-                Ok(0) => {
+            let req = match read_request(&mut stream) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
                     stopping = true;
                     break;
                 }
-                Ok(n) => n,
                 Err(_) => break,
             };
-            let (len, timeout_secs) = if first == SESSION_MAGIC {
-                let len = match read_u32(&mut stream) {
-                    Ok(n) => n,
-                    Err(_) => break,
-                };
-                let secs = read_u32(&mut stream).unwrap_or(300).clamp(1, 86_400) as u64;
-                (len as usize, secs)
-            } else {
-                (first as usize, 300)
-            };
-            if len > 1_000_000 {
-                break;
-            }
-            let mut cmd = vec![0u8; len];
-            if stream.read_exact(&mut cmd).is_err() {
-                break;
-            }
             while rx.try_recv().is_ok() {}
             counter += 1;
-            let marker = format!("__STATICA_DONE_{counter}__:");
-            let script = format!(
-                "{}\nprintf '\\n__STATICA_DONE_%s__:%s\\n' \"{counter}\" \"$?\"\n",
-                String::from_utf8_lossy(&cmd)
-            );
-            if stdin.write_all(script.as_bytes()).is_err() || stdin.flush().is_err() {
+            let mut run = run_script(&mut stdin, &rx, &req.cmd, req.timeout, counter);
+            let cmd_text = String::from_utf8_lossy(&req.cmd).to_string();
+            run.out = clean_session_stream(&run.out, &cmd_text, true);
+            run.err = clean_session_stream(&run.err, "", false);
+            run.merged = clean_session_stream(&run.merged, &cmd_text, true);
+            if write_reply(&mut stream, &run, req.separated).is_err() {
                 break;
             }
-            let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-            let mut out = Vec::new();
-            let (code, body) = loop {
-                match rx.recv_timeout(Duration::from_millis(500)) {
-                    Ok(chunk) => {
-                        out.extend_from_slice(&chunk);
-                        if let Some(pos) = find_bytes(&out, marker.as_bytes()) {
-                            let after = &out[pos + marker.len()..];
-                            let end = after
-                                .iter()
-                                .position(|&b| b == b'\n' || b == b'\r')
-                                .unwrap_or(after.len());
-                            let code = String::from_utf8_lossy(&after[..end])
-                                .trim()
-                                .parse::<i32>()
-                                .unwrap_or(1);
-                            break (code, out[..pos].to_vec());
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
-                        // Restart the shell rather than leaving it mid-command:
-                        // a timed-out guest command would poison later calls.
-                        stopping = true;
-                        break (-1, b"session command timed out; session restarted".to_vec());
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        break (-1, b"guest shell exited".to_vec());
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                }
-            };
-            let cmd_text = String::from_utf8_lossy(&cmd);
-            let body_text = String::from_utf8_lossy(&body);
-            let mut lines: Vec<&str> = body_text
-                .lines()
-                .filter(|l| !l.contains("__STATICA_DONE_%s__") && !l.contains("stty -echo; export PS1"))
-                .collect();
-            while lines
-                .first()
-                .map(|l| l.trim_end_matches('\r').trim() == cmd_text.trim())
-                .unwrap_or(false)
-            {
-                lines.remove(0);
-            }
-            let clean: Vec<u8> = lines.join("\n").into_bytes();
-            if write_u32(&mut stream, code as u32).is_err()
-                || write_u32(&mut stream, clean.len() as u32).is_err()
-                || stream.write_all(&clean).is_err()
-            {
+            if run.timed_out {
+                stopping = true;
                 break;
             }
-            if stopping {
-                break;
-            }
+        }
+        if stopping {
+            break;
         }
     }
     let _ = child.kill();
     let _ = child.wait();
-    let _ = fs::remove_file(&sock);
+    let _ = fs::remove_file(sock);
     Ok(())
 }
 
@@ -5115,6 +5565,7 @@ pub fn redroid(ctx: &Ctx, args: &[String]) -> Result<(), String> {
     let mut height = env_or("STATICA_REDROID_HEIGHT", "720");
     let mut dpi = env_or("STATICA_REDROID_DPI", "240");
     let mut fps = env_or("STATICA_REDROID_FPS", "60");
+    let mut with_bridge = false;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -5127,6 +5578,7 @@ pub fn redroid(ctx: &Ctx, args: &[String]) -> Result<(), String> {
             "--dpi" => dpi = next(rest, &mut i, "--dpi")?,
             "--fps" => fps = next(rest, &mut i, "--fps")?,
             "--bind" => bind = next(rest, &mut i, "--bind")?,
+            "--with-bridge" => with_bridge = true,
             arg if arg.starts_with("--") => {
                 return Err(format!("redroid: unknown option {arg:?}"));
             }
@@ -5190,6 +5642,9 @@ pub fn redroid(ctx: &Ctx, args: &[String]) -> Result<(), String> {
         .join(&name)
         .join("data");
 
+    if with_bridge && sub != "check" {
+        return Err("redroid --with-bridge is a check-only assertion: the bridge has to ship inside the image; verify it with `redroid check --with-bridge`".into());
+    }
     match sub {
         "check" => {
             let docker_bin = util::which("docker").is_some();
@@ -5198,7 +5653,24 @@ pub fn redroid(ctx: &Ctx, args: &[String]) -> Result<(), String> {
             let binfmt = binfmt_aarch64();
             let host = adb::host_arch();
             let bridge = redroid_image_bridge(&image);
-            let human = format!(
+            let mut hints: Vec<String> = Vec::new();
+            if !docker_bin {
+                hints.push("install Docker (https://docs.docker.com/engine/install/) or `sudo apt-get install -y docker.io`".into());
+            } else if docker.is_err() {
+                hints.push("start the daemon: `sudo systemctl start docker` (or `sudo dockerd >/tmp/dockerd.log 2>&1 &`)".into());
+            }
+            if !binder {
+                hints.push("enable binderfs (kernel CONFIG_ANDROID_BINDERFS), then `sudo mkdir -p /dev/binderfs && sudo mount -t binder binder /dev/binderfs`".into());
+            }
+            if !binfmt {
+                hints.push("arm64 images on x86_64 need `sudo apt-get install -y qemu-user-static binfmt-support && sudo update-binfmts --enable qemu-aarch64`".into());
+            }
+            let bridge_note = if adb::host_is_x86() {
+                "x86_64 images need libndk/libhoudini for arm64 APKs; statica never pulls images, so pull and verify yours first (`redroid check --with-bridge`)"
+            } else {
+                "arm64 host: use a native arm64 image, no bridge needed"
+            };
+            let mut human = format!(
                 "host: {host}\ndocker: {}\ndocker daemon: {}\nbinderfs: {}\nbinfmt qemu-aarch64: {}\nname: {name}\nimage: {image}\nimage arm64 bridge: {bridge}\ngpu: {gpu}\npersistent data: {}",
                 yes_no(docker_bin),
                 if docker.is_ok() { "ok" } else { "unavailable" },
@@ -5206,10 +5678,14 @@ pub fn redroid(ctx: &Ctx, args: &[String]) -> Result<(), String> {
                 yes_no(binfmt),
                 data_dir.display(),
             );
+            human.push_str(&format!("\nbridge note: {bridge_note}"));
+            for h in &hints {
+                human.push_str(&format!("\nhint: {h}"));
+            }
             ctx.emit(
                 &human,
                 &format!(
-                    "{{\"host\":{},\"docker\":{},\"dockerDaemon\":{},\"binderfs\":{},\"binfmt_aarch64\":{},\"image\":{},\"imageBridge\":{},\"name\":{},\"gpu\":{},\"data\":{}}}",
+                    "{{\"host\":{},\"docker\":{},\"dockerDaemon\":{},\"binderfs\":{},\"binfmt_aarch64\":{},\"image\":{},\"imageBridge\":{},\"bridgeNote\":{},\"hints\":[{}],\"withBridge\":{},\"name\":{},\"gpu\":{},\"data\":{}}}",
                     jstr(host),
                     docker_bin,
                     docker.is_ok(),
@@ -5217,11 +5693,27 @@ pub fn redroid(ctx: &Ctx, args: &[String]) -> Result<(), String> {
                     binfmt,
                     jstr(&image),
                     jstr(&bridge),
+                    jstr(bridge_note),
+                    hints.iter().map(|h| jstr(h)).collect::<Vec<_>>().join(","),
+                    with_bridge,
                     jstr(&name),
                     jstr(&gpu),
                     jstr(&data_dir.display().to_string())
                 ),
             );
+            if with_bridge && adb::host_is_x86() {
+                if bridge == "libndk/libhoudini" {
+                    log("with-bridge: image ships libndk/libhoudini; arm64 APKs should install");
+                } else if bridge.starts_with("not inspected") {
+                    return Err(format!(
+                        "cannot verify the bridge without the local image ({bridge}); `docker pull {image}` first, then rerun `redroid check --with-bridge` (statica does not pull images itself)"
+                    ));
+                } else {
+                    return Err(format!(
+                        "image {image} has no libndk/libhoudini; --with-bridge cannot run arm64 APKs. Use an arm64 image on a host with binfmt, or a physical arm64 phone."
+                    ));
+                }
+            }
             docker?;
             if !binder {
                 return Err("Redroid needs binderfs (`/dev/binderfs` or the binder kernel module); this host does not expose it".into());
@@ -5591,5 +6083,113 @@ mod tests {
         assert_eq!(shq("com.a/.B`touch /tmp/x`"), "'com.a/.B`touch /tmp/x`'");
         assert_eq!(shq("com.a/.B'C"), "'com.a/.B'\\''C'");
         assert_eq!(shq("plain"), "'plain'");
+    }
+
+    #[test]
+    fn session_frames_roundtrip_and_split_streams() {
+        use std::io::Cursor;
+        let mut frame = Vec::new();
+        write_u32(&mut frame, SESSION_MAGIC_STREAMS).unwrap();
+        write_u32(&mut frame, 3).unwrap();
+        write_u32(&mut frame, 7).unwrap();
+        frame.extend_from_slice(b"pwd");
+        let req = read_request(&mut Cursor::new(frame)).unwrap().unwrap();
+        assert!(req.separated);
+        assert_eq!(req.timeout, 7);
+        assert_eq!(req.cmd, b"pwd");
+
+        let run = SessionRun {
+            code: 0,
+            out: b"out".to_vec(),
+            err: b"err".to_vec(),
+            merged: b"out\nerr".to_vec(),
+            timed_out: false,
+        };
+        let mut reply = Vec::new();
+        write_reply(&mut reply, &run, true).unwrap();
+        let mut cur = Cursor::new(reply);
+        assert_eq!(read_u32(&mut cur).unwrap(), 0);
+        assert_eq!(read_blob(&mut cur).unwrap(), b"out");
+        assert_eq!(read_blob(&mut cur).unwrap(), b"err");
+        assert_eq!(cur.position() as usize, cur.get_ref().len());
+
+        // Legacy shape: length first, default 300 s timeout, merged reply.
+        let mut legacy = Vec::new();
+        write_u32(&mut legacy, 2).unwrap();
+        legacy.extend_from_slice(b"ls");
+        let req = read_request(&mut Cursor::new(legacy)).unwrap().unwrap();
+        assert!(!req.separated);
+        assert_eq!(req.timeout, 300);
+        assert_eq!(req.cmd, b"ls");
+
+        assert!(read_request(&mut Cursor::new(0u32.to_le_bytes().to_vec()))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn session_cleanup_drops_marker_and_echo() {
+        let body = b"echo hi\nhi\n__STATICA_DONE_1__:0\n";
+        assert_eq!(clean_session_stream(body, "echo hi", true), b"hi");
+        // stderr keeps its text and never drops a line for matching the command.
+        assert_eq!(clean_session_stream(b"echo hi\nharmless\n", "echo hi", false), b"echo hi\nharmless");
+    }
+
+    #[test]
+    fn translation_risk_only_for_arm64_only_apks() {
+        assert!(arm64_only(&["arm64-v8a".to_string()]));
+        assert!(!arm64_only(&["arm64-v8a".to_string(), "x86_64".to_string()]));
+        assert!(!arm64_only(&[]));
+    }
+
+    #[test]
+    fn session_daemon_recovers_after_a_timeout() {
+        use std::os::unix::net::UnixStream;
+        let dir = std::env::temp_dir().join(format!("statica-sess-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s.sock");
+        let fake = dir.join("adb");
+        fs::write(&fake, "#!/bin/sh\nexec /bin/sh\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let connect = |path: &Path| loop {
+            if let Ok(st) = UnixStream::connect(path) {
+                break st;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let (s, f) = (sock.clone(), fake.clone());
+        let daemon = std::thread::spawn(move || session_daemon_at(&s, &f, "test"));
+        let mut stream = connect(&sock);
+        let (code, out, err) = session_exchange(&mut stream, "echo hi", 10, true).unwrap();
+        assert_eq!(code, 0, "stderr: {err}");
+        assert!(out.contains("hi"), "{out:?}");
+        let (code, out, err) = session_exchange(&mut stream, "echo second", 10, true).unwrap();
+        assert_eq!(code, 0, "stderr: {err}");
+        assert!(out.contains("second"), "{out:?}");
+
+        let (code, _out, err) = session_exchange(&mut stream, "sleep 5", 1, true).unwrap();
+        assert_eq!(code, SESSION_TIMEOUT_CODE);
+        assert!(err.contains("timed out"), "{err:?}");
+        drop(stream);
+        let _ = daemon.join().unwrap();
+        assert!(!sock.exists(), "timed-out daemon must remove its socket");
+
+        // Production's session_connect starts a fresh daemon on the next call.
+        let (s, f) = (sock.clone(), fake.clone());
+        let daemon = std::thread::spawn(move || session_daemon_at(&s, &f, "test"));
+        let mut stream = connect(&sock);
+        let (code, out, err) = session_exchange(&mut stream, "echo recovered", 10, true).unwrap();
+        assert_eq!(code, 0, "stderr: {err}");
+        assert!(out.contains("recovered"), "{out:?}");
+        drop(stream);
+        // A daemon with no pending timeout keeps serving: stop it explicitly.
+        let mut stop = connect(&sock);
+        write_u32(&mut stop, 0).unwrap();
+        drop(stop);
+        let _ = daemon.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

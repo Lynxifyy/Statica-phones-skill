@@ -3,6 +3,7 @@ mod avd;
 mod cmd;
 mod ui;
 mod util;
+mod zip;
 
 use std::path::PathBuf;
 use std::process::exit;
@@ -61,7 +62,7 @@ DEVICE
   snapshot list|save|load|delete [NAME]   quick-boot snapshots (ext4 AVD home)
   up [--api N] [--image default|aosp_atd|google_atd|google_apis|google_apis_playstore]
      [--abi x86_64|arm64-v8a] (default: host arch + image: arm64/arm64-v8a/google_apis, x86_64/default)
-     [--device PROFILE] [--gpu MODE] [--audio]
+     [--device PROFILE] [--gpu auto|swiftshader_indirect|angle_indirect|host|guest|off] [--audio]
      [--camera-back none|emulated|webcam0] [--camera-front ...] [--storage MB]
      [--writable-system] [--bluetooth] [--port P] [--memory MB] [--cores N] [--timeout S]
      [--snapshot|--fast] [--wipe]
@@ -69,6 +70,7 @@ DEVICE
   connect HOST[:PORT]           attach to a physical phone or Redroid/Waydroid
   redroid up|down|status|check [IMAGE] [PORT]
            [--name NAME] [--gpu host|guest] [--width N] [--height N] [--dpi N] [--fps N]
+           [--with-bridge]             check: assert the local image ships libndk/libhoudini
                                        persistent Redroid container (x86_64 or arm64)
   disconnect [SERIAL]           detach an adb-connect target
   down [--all] [--save]                  stop the device(s)
@@ -151,6 +153,9 @@ SENSORS / TELEPHONY
 EVIDENCE
   smoke --apk F [--apk F2] [--split-dir D] [--pkg P] [--out D] [--dwell S]
         [--launch-timeout S] [--ui-timeout S] [--action CMD]... [--aot]
+  bugreport <pkg> [--out DIR] [--timeout S]
+                                one-shot evidence bundle: device, focus, gfxinfo,
+                                meminfo, logcat, crashes, ui tree, screenshot
   bench [--iterations N]
 
 DEVICE CONTROL
@@ -585,6 +590,16 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
             let p = positional(&args);
             let apk = p.first().ok_or("preflight needs an apk")?;
             cmd::preflight(ctx, apk)
+        }
+        "bugreport" => {
+            let out = take_value(&mut args, "--out");
+            let timeout = take_value(&mut args, "--timeout")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60);
+            let p = positional(&args);
+            let pkg = p.first().ok_or("bugreport needs a package name")?;
+            let out = out.unwrap_or_else(|| format!("statica-bugreport-{pkg}"));
+            cmd::bugreport(ctx, pkg, &PathBuf::from(out), timeout)
         }
         "health" => cmd::health(ctx),
         "display" => {

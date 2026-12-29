@@ -340,19 +340,20 @@ impl Adb {
             .filter(|s| !s.is_empty())
     }
 
-    /// All key props in one adb round-trip instead of four.
+    /// All key props in one adb round-trip instead of six. Values are labelled
+    /// so an empty property cannot shift the fields that follow it.
     pub fn props(&self) -> Props {
         let raw = self
-            .sh_try("getprop ro.build.version.release; getprop ro.build.version.sdk; getprop ro.product.cpu.abi; getprop ro.product.cpu.abilist; getprop sys.boot_completed")
+            .sh_try(
+                "echo R=$(getprop ro.build.version.release); \
+                 echo S=$(getprop ro.build.version.sdk); \
+                 echo A=$(getprop ro.product.cpu.abi); \
+                 echo L=$(getprop ro.product.cpu.abilist); \
+                 echo B=$(getprop ro.dalvik.vm.native.bridge); \
+                 echo C=$(getprop sys.boot_completed)",
+            )
             .unwrap_or_default();
-        let mut it = raw.lines().map(|l| l.trim().to_string());
-        Props {
-            release: it.next().unwrap_or_default(),
-            sdk: it.next().unwrap_or_default(),
-            abi: it.next().unwrap_or_default(),
-            abilist: it.next().unwrap_or_default(),
-            boot_completed: it.next().unwrap_or_default(),
-        }
+        Props::parse(&raw)
     }
 }
 
@@ -361,7 +362,52 @@ pub struct Props {
     pub sdk: String,
     pub abi: String,
     pub abilist: String,
+    /// `ro.dalvik.vm.native.bridge`, e.g. `libndk_translation.so`.
+    pub native_bridge: String,
     pub boot_completed: String,
+}
+
+impl Props {
+    fn parse(raw: &str) -> Self {
+        let mut p = Props {
+            release: String::new(),
+            sdk: String::new(),
+            abi: String::new(),
+            abilist: String::new(),
+            native_bridge: String::new(),
+            boot_completed: String::new(),
+        };
+        for line in raw.lines() {
+            let line = line.trim();
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim().to_string();
+            match key {
+                "R" => p.release = value,
+                "S" => p.sdk = value,
+                "A" => p.abi = value,
+                "L" => p.abilist = value,
+                "B" => p.native_bridge = value,
+                "C" => p.boot_completed = value,
+                _ => {}
+            }
+        }
+        p
+    }
+}
+
+/// How this guest runs arm64 APKs: `native`, `translated` or `unsupported`.
+/// Translation needs both an arm64 entry in `abilist` and a bridge library.
+pub fn arm64_mode(abi: &str, abilist: &str, native_bridge: &str) -> &'static str {
+    let lists_arm64 = abilist.split(',').any(|a| a.trim() == "arm64-v8a");
+    if abi.starts_with("arm64") || abi.starts_with("armv8") {
+        "native"
+    } else if lists_arm64 && !native_bridge.trim().is_empty() {
+        "translated"
+    } else {
+        "unsupported"
+    }
 }
 
 pub fn devices() -> Vec<DeviceInfo> {
@@ -429,6 +475,36 @@ mod tests {
     #[test]
     fn host_arch_is_known() {
         assert!(!host_arch().is_empty());
+    }
+
+    #[test]
+    fn arm64_mode_needs_both_abilist_and_bridge_for_translation() {
+        assert_eq!(arm64_mode("arm64-v8a", "arm64-v8a,armeabi-v7a", ""), "native");
+        assert_eq!(
+            arm64_mode("x86_64", "x86_64,arm64-v8a", "libndk_translation.so"),
+            "translated"
+        );
+        assert_eq!(
+            arm64_mode("x86_64", "x86_64,arm64-v8a", "libhoudini.so"),
+            "translated"
+        );
+        assert_eq!(arm64_mode("x86_64", "x86_64,x86", ""), "unsupported");
+        // An abilist alone is not enough: without a bridge the guest cannot run it.
+        assert_eq!(
+            arm64_mode("x86_64", "x86_64,arm64-v8a", ""),
+            "unsupported"
+        );
+    }
+
+    #[test]
+    fn props_survive_empty_values() {
+        let p = Props::parse("R=\nS=35\nA=x86_64\nL=x86_64,arm64-v8a\nB=libndk_translation.so\nC=1");
+        assert_eq!(p.release, "");
+        assert_eq!(p.sdk, "35");
+        assert_eq!(p.abi, "x86_64");
+        assert_eq!(p.abilist, "x86_64,arm64-v8a");
+        assert_eq!(p.native_bridge, "libndk_translation.so");
+        assert_eq!(p.boot_completed, "1");
     }
 
     #[test]
