@@ -89,6 +89,8 @@ pub struct Guest {
     /// Extra environment for the emulator (`VK_ICD_FILENAMES` for custom ICDs).
     pub gpu_env: Vec<(String, String)>,
     pub storage_mb: Option<u32>,
+    /// Guest display refresh rate written as `hw.lcd.fps` when set.
+    pub fps: Option<u32>,
     pub writable_system: bool,
     /// RAM and vCPU count written into config.ini and passed to the emulator.
     pub memory_mb: u32,
@@ -112,6 +114,7 @@ impl Guest {
             camera_back: "none".to_string(),
             camera_front: "none".to_string(),
             storage_mb: None,
+            fps: None,
             writable_system: false,
             memory_mb: 2048,
             cores: 2,
@@ -175,6 +178,10 @@ fn config_body(body: &str, g: &Guest) -> String {
         let (k, v) = l.split_once('=')?;
         (k.trim() == "disk.dataPartition.size").then(|| v.trim().to_string())
     });
+    let existing_fps = body.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        (k.trim() == "hw.lcd.fps").then(|| v.trim().to_string())
+    });
     let managed = [
         "hw.gpu.enabled",
         "hw.gpu.mode",
@@ -184,6 +191,7 @@ fn config_body(body: &str, g: &Guest) -> String {
         "hw.cpu.ncore",
         "showDeviceFrame",
         "disk.dataPartition.size",
+        "hw.lcd.fps",
         "hw.keyboard",
         "hw.mainKeys",
     ];
@@ -212,6 +220,14 @@ fn config_body(body: &str, g: &Guest) -> String {
         None => {
             if let Some(v) = existing_storage {
                 lines.push(format!("disk.dataPartition.size = {v}"));
+            }
+        }
+    }
+    match g.fps {
+        Some(fps) => lines.push(format!("hw.lcd.fps = {fps}")),
+        None => {
+            if let Some(v) = existing_fps {
+                lines.push(format!("hw.lcd.fps = {v}"));
             }
         }
     }
@@ -595,9 +611,30 @@ pub fn launch(
         let start = Instant::now();
         let mut last_report = 0u64;
         let mut poll = Duration::from_millis(500);
+        let mut offline_streak = 0u8;
+        let mut recovery_tried = false;
         loop {
             if adb.booted() {
                 return Ok(start.elapsed().as_secs());
+            }
+            match adb.state().as_deref() {
+                Some("offline") => {
+                    offline_streak = offline_streak.saturating_add(1);
+                    if offline_streak >= 3 && !recovery_tried {
+                        recovery_tried = true;
+                        util::log("adb reports the device offline; trying `reconnect offline`, then a server restart");
+                        match crate::adb::recover_offline(&adb.serial) {
+                            Ok(true) => util::log("adb device recovered from offline"),
+                            Ok(false) => {}
+                            Err(e) => util::log(&format!("adb offline recovery failed: {e}")),
+                        }
+                    }
+                }
+                Some("device") => {
+                    offline_streak = 0;
+                    recovery_tried = false;
+                }
+                _ => offline_streak = 0,
             }
             if let Some(port) = port {
                 // `running_pid` returns None once the process is gone, so it
@@ -837,6 +874,20 @@ mod tests {
         ] {
             assert_eq!(merged.matches(key).count(), 1, "{key} duplicated in {merged}");
         }
+    }
+
+    #[test]
+    fn config_body_sets_and_preserves_guest_fps() {
+        let mut g = Guest::new(Some(DEFAULT_API), None, None, None);
+        let body = "hw.lcd.fps = 90\nhw.ramSize = 2048\n";
+        let preserved = config_body(body, &g);
+        assert!(preserved.contains("hw.lcd.fps = 90"), "{preserved}");
+        assert_eq!(preserved.matches("hw.lcd.fps").count(), 1);
+
+        g.fps = Some(60);
+        let pinned = config_body(body, &g);
+        assert!(pinned.contains("hw.lcd.fps = 60"), "{pinned}");
+        assert_eq!(pinned.matches("hw.lcd.fps").count(), 1);
     }
 
     #[test]

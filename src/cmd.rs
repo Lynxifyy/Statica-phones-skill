@@ -50,6 +50,7 @@ pub struct UpOpts {
     pub camera_back: String,
     pub camera_front: String,
     pub storage_mb: Option<u32>,
+    pub fps: Option<u32>,
     pub writable_system: bool,
     pub bluetooth: bool,
 }
@@ -64,6 +65,7 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
     g.camera_back = o.camera_back.clone();
     g.camera_front = o.camera_front.clone();
     g.storage_mb = o.storage_mb;
+    g.fps = o.fps;
     g.writable_system = o.writable_system;
     g.memory_mb = o.memory;
     g.cores = o.cores;
@@ -105,6 +107,9 @@ pub fn up(ctx: &Ctx, o: &UpOpts) -> Result<(), String> {
     }
     if o.storage_mb == Some(0) {
         return Err("--storage must be greater than zero".into());
+    }
+    if o.fps == Some(0) {
+        return Err("--fps must be greater than zero".into());
     }
     if o.memory == 0 || o.cores == 0 {
         return Err("--memory and --cores must be greater than zero".into());
@@ -420,7 +425,25 @@ pub fn status(ctx: &Ctx) -> Result<(), String> {
         let mut abilist = String::new();
         let mut bridge = String::new();
         let mut boot = String::new();
-        if d.state == "device" {
+        let mut state = d.state.clone();
+        if state == "offline" {
+            let mut confirmed = 0u8;
+            if let Ok(a) = Adb::new(&d.serial) {
+                for _ in 0..2 {
+                    if a.state().as_deref() == Some("offline") {
+                        confirmed += 1;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+            if confirmed >= 2 {
+                log(&format!("{} is offline; trying adb recovery", d.serial));
+                if let Ok(true) = adb::recover_offline(&d.serial) {
+                    state = "device".to_string();
+                }
+            }
+        }
+        if state == "device" {
             if let Ok(a) = Adb::new(&d.serial) {
                 let p = a.props();
                 release = p.release;
@@ -438,7 +461,7 @@ pub fn status(ctx: &Ctx) -> Result<(), String> {
         rows.push(format!(
             "{}  state={}  android={}  api={}  abi={}  arm64={}  booted={}",
             d.serial,
-            d.state,
+            state,
             if release.is_empty() { "-" } else { &release },
             if sdk.is_empty() { "-" } else { &sdk },
             if abi.is_empty() { "-" } else { &abi },
@@ -448,7 +471,7 @@ pub fn status(ctx: &Ctx) -> Result<(), String> {
         json.push(format!(
             "{{\"serial\":{},\"state\":{},\"android\":{},\"sdk\":{},\"abi\":{},\"abilist\":{},\"native_bridge\":{},\"arm64\":{},\"translation\":{},\"booted\":{}}}",
             jstr(&d.serial),
-            jstr(&d.state),
+            jstr(&state),
             jstr(&release),
             jstr(&sdk),
             jstr(&abi),
@@ -1917,6 +1940,7 @@ pub fn logs(ctx: &Ctx, o: &LogOpts) -> Result<(), String> {
     args.insert(1, "-d".into());
     let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let raw = adb.out(&refs)?;
+    let mut hints = Vec::new();
     let filtered = if o.crash {
         let source = if tags.is_empty() {
             raw.clone()
@@ -1926,7 +1950,9 @@ pub fn logs(ctx: &Ctx, o: &LogOpts) -> Result<(), String> {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        crash_blocks(&source, pkg.unwrap_or("")).join("\n")
+        let blocks = crash_blocks(&source, pkg.unwrap_or(""));
+        hints = crash_hints(&blocks);
+        blocks.join("\n")
     } else {
         let keep: Vec<&str> = raw
             .lines()
@@ -1938,15 +1964,19 @@ pub fn logs(ctx: &Ctx, o: &LogOpts) -> Result<(), String> {
         ctx.emit(
             "",
             &format!(
-                "{{\"crash\":{},\"package\":{},\"lines\":{},\"log\":{}}}",
+                "{{\"crash\":{},\"package\":{},\"lines\":{},\"crash_hints\":{},\"log\":{}}}",
                 o.crash,
                 jstr(pkg.unwrap_or("")),
                 filtered.lines().count(),
+                crash_hints_json(&hints),
                 jstr(&filtered)
             ),
         );
     } else {
         println!("{filtered}");
+        for hint in &hints {
+            println!("hint [{}]: {}", hint.class, hint.summary);
+        }
     }
     if o.crash && filtered.trim().is_empty() {
         log("no crash blocks found");
@@ -1954,11 +1984,79 @@ pub fn logs(ctx: &Ctx, o: &LogOpts) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrashHint {
+    pub class: &'static str,
+    pub summary: &'static str,
+}
+
+/// Classify a crash block without touching a device. Order matters: a
+/// translator fault is the root cause even when the app later fails in Swappy.
+pub fn classify_crash(block: &str) -> Option<CrashHint> {
+    let lower = block.to_ascii_lowercase();
+    if lower.contains("berberis::handlehostsignal")
+        || lower.contains("libndk_translation.so")
+        || lower.contains("libhoudini.so")
+        || lower.contains("cannot process signal 11")
+    {
+        return Some(CrashHint {
+            class: "native_bridge_fault",
+            summary: "ARM64 binary translator fault (libndk_translation/berberis), not necessarily an app bug; try --gpu angle_indirect/guest or a real arm64 device",
+        });
+    }
+    if lower.contains("swappy::swappygl") || lower.contains("swappydisplaymanager") {
+        return Some(CrashHint {
+            class: "swappy_gl_init",
+            summary: "Swappy frame-pacing init crash; display/refresh-rate/EGL extension differences under emulation commonly trigger it (try --fps 60, --gpu angle_indirect/guest, or a real arm64 device)",
+        });
+    }
+    let bluetooth_abort = lower.contains("bt_stack_manage")
+        || (lower.contains("droid.bluetooth")
+            && (lower.contains("sigabrt")
+                || lower.contains("abort message")
+                || lower.contains("fatal signal 6")));
+    if bluetooth_abort {
+        return Some(CrashHint {
+            class: "known_tcg_quirk",
+            summary: "Known TCG Bluetooth system-service abort (bt_stack_manage); usually unrelated to the app under test",
+        });
+    }
+    None
+}
+
+pub fn crash_hints(blocks: &[String]) -> Vec<CrashHint> {
+    let mut hints = Vec::new();
+    for block in blocks {
+        if let Some(hint) = classify_crash(block) {
+            if !hints.iter().any(|h: &CrashHint| h.class == hint.class) {
+                hints.push(hint);
+            }
+        }
+    }
+    hints
+}
+
+pub fn crash_hints_json(hints: &[CrashHint]) -> String {
+    format!(
+        "[{}]",
+        hints
+            .iter()
+            .map(|h| format!(
+                "{{\"class\":{},\"summary\":{}}}",
+                jstr(h.class),
+                jstr(h.summary)
+            ))
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
 fn is_crash_start(line: &str) -> bool {
     line.contains("FATAL EXCEPTION")
         || line.contains("ANR in ")
         || line.contains("beginning of crash")
         || line.contains("Fatal signal")
+        || line.contains("Abort message:")
 }
 
 pub fn crash_blocks(log: &str, pkg: &str) -> Vec<String> {
@@ -2089,11 +2187,29 @@ fn field(line: &str, key: &str) -> String {
     String::new()
 }
 
-fn apk_native_profile(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+fn swappy_signals(entries: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in entries {
+        let lower = name.to_ascii_lowercase();
+        if (lower.contains("libswappy")
+            || lower.contains("swappy")
+            || lower.contains("libminecraftpe.so"))
+            && !out.contains(name)
+        {
+            out.push(name.clone());
+        }
+    }
+    out
+}
+
+type ApkProfile = (Vec<String>, Vec<String>, Vec<String>);
+
+fn apk_native_profile(path: &Path) -> Result<ApkProfile, String> {
     let entries = crate::zip::entries(path)?;
     Ok((
         crate::zip::lib_abis(&entries),
         crate::zip::risk_signals(&entries),
+        swappy_signals(&entries),
     ))
 }
 
@@ -2106,13 +2222,13 @@ pub fn preflight(ctx: &Ctx, apk: &str) -> Result<(), String> {
     let profile = apk_native_profile(&path);
     let mut early_warnings = Vec::new();
     let aapt_ok = aapt2().is_ok();
-    let (zip_abis, risk_signals) = match profile {
+    let (zip_abis, risk_signals, swappy_signals) = match profile {
         Ok(v) => v,
         Err(e) if aapt_ok => {
             early_warnings.push(format!(
                 "could not inspect the APK zip ({e}); ABI checks use aapt2 output only"
             ));
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new())
         }
         Err(e) => return Err(e),
     };
@@ -2186,6 +2302,13 @@ pub fn preflight(ctx: &Ctx, apk: &str) -> Result<(), String> {
         warnings.push(w);
     }
     let translation_risk = arm64 == "translated" && arm64_only(&apk_abis);
+    let swappy_translation_risk = arm64 == "translated" && !swappy_signals.is_empty();
+    if swappy_translation_risk {
+        warnings.push(format!(
+            "APK links Swappy/frame pacing ({}); SwappyGL/SwappyDisplayManager init has been observed to SIGABRT under libndk_translation/berberis before gameplay. This is not a bug Statica can patch in the closed-source translator: prefer a physical arm64 device (`connect`) or try --gpu angle_indirect/guest and pin --fps 60.",
+            swappy_signals.join(", ")
+        ));
+    }
     let pkg_label = if info.package.is_empty() {
         "-".to_string()
     } else {
@@ -2221,7 +2344,7 @@ pub fn preflight(ctx: &Ctx, apk: &str) -> Result<(), String> {
     ctx.emit(
         &human,
         &format!(
-            "{{\"package\":{},\"aapt\":{},\"versionCode\":{},\"versionName\":{},\"minSdk\":{},\"targetSdk\":{},\"abis\":[{}],\"libAbis\":[{}],\"riskSignals\":[{}],\"launchable\":{},\"deviceSdk\":{},\"deviceAbis\":[{}],\"deviceArm64\":{},\"translationRisk\":{},\"problems\":[{}],\"warnings\":[{}]}}",
+            "{{\"package\":{},\"aapt\":{},\"versionCode\":{},\"versionName\":{},\"minSdk\":{},\"targetSdk\":{},\"abis\":[{}],\"libAbis\":[{}],\"riskSignals\":[{}],\"swappySignals\":[{}],\"launchable\":{},\"deviceSdk\":{},\"deviceAbis\":[{}],\"deviceArm64\":{},\"translationRisk\":{},\"swappyTranslationRisk\":{},\"problems\":[{}],\"warnings\":[{}]}}",
             jstr(&info.package),
             aapt_ok,
             jstr(&info.version_code),
@@ -2231,11 +2354,13 @@ pub fn preflight(ctx: &Ctx, apk: &str) -> Result<(), String> {
             apk_abis.iter().map(|a| jstr(a)).collect::<Vec<_>>().join(","),
             zip_abis.iter().map(|a| jstr(a)).collect::<Vec<_>>().join(","),
             risk_signals.iter().map(|a| jstr(a)).collect::<Vec<_>>().join(","),
+            swappy_signals.iter().map(|a| jstr(a)).collect::<Vec<_>>().join(","),
             jstr(&info.launchable),
             device_sdk,
             device_abis.iter().map(|a| jstr(a)).collect::<Vec<_>>().join(","),
             jstr(arm64),
             translation_risk,
+            swappy_translation_risk,
             problems.iter().map(|p| jstr(p)).collect::<Vec<_>>().join(","),
             warnings.iter().map(|p| jstr(p)).collect::<Vec<_>>().join(",")
         ),
@@ -2295,6 +2420,7 @@ pub fn bugreport(ctx: &Ctx, pkg: &str, out: &Path, ui_timeout: u64) -> Result<()
         .join("\n");
     let crashes = crash_blocks(&raw, pkg);
     let crash_text = crashes.join("\n\n");
+    let hints = crash_hints(&crashes);
     let ui = ui_dump(&adb, Duration::from_secs(ui_timeout.max(5)))
         .map(|(xml, _)| ui::render(&ui::parse(&xml)))
         .unwrap_or_default();
@@ -2336,7 +2462,7 @@ pub fn bugreport(ctx: &Ctx, pkg: &str, out: &Path, ui_timeout: u64) -> Result<()
     } else {
         log("warning: screenshot capture failed; the report has no screenshot.png");
     }
-    let summary = format!(
+    let mut summary = format!(
         "package: {pkg}
 serial: {}
 pid: {}
@@ -2356,6 +2482,12 @@ files: {}
         if ui.is_empty() { "unavailable" } else { "ui.txt" },
         files.join(", ")
     );
+    if !hints.is_empty() {
+        summary.push_str("\ncrash hints:\n");
+        for hint in &hints {
+            summary.push_str(&format!("- {}: {}\n", hint.class, hint.summary));
+        }
+    }
     fs::write(out.join("summary.txt"), &summary)
         .map_err(|e| format!("write {}: {e}", out.join("summary.txt").display()))?;
     files.push("summary.txt".to_string());
@@ -2370,7 +2502,7 @@ files: {}
     ctx.emit(
         &human,
         &format!(
-            "{{\"package\":{},\"out\":{},\"serial\":{},\"pid\":{},\"frames\":{},\"focused\":{},\"crashes\":{},\"screenshot\":{},\"ui\":{},\"files\":[{}],\"duration_ms\":{}}}",
+            "{{\"package\":{},\"out\":{},\"serial\":{},\"pid\":{},\"frames\":{},\"focused\":{},\"crashes\":{},\"crash_hints\":{},\"screenshot\":{},\"ui\":{},\"files\":[{}],\"duration_ms\":{}}}",
             jstr(pkg),
             jstr(&out.display().to_string()),
             jstr(&ctx.serial),
@@ -2378,6 +2510,7 @@ files: {}
             frames,
             jstr(&focused),
             crashes.len(),
+            crash_hints_json(&hints),
             screenshot.is_some(),
             !ui.is_empty(),
             files.iter().map(|f| jstr(f)).collect::<Vec<_>>().join(","),
@@ -2483,7 +2616,21 @@ pub fn smoke(ctx: &Ctx, o: &SmokeOpts) -> Result<(), String> {
 
     let raw = adb.out(&["logcat", "-d", "-v", "threadtime"]).unwrap_or_default();
     let _ = fs::write(o.out.join("logcat.txt"), &raw);
-    let crashes = crash_blocks(&raw, &package);
+    let all_crashes = crash_blocks(&raw, "");
+    let crashes: Vec<String> = all_crashes
+        .iter()
+        .filter(|block| block.contains(&package))
+        .cloned()
+        .collect();
+    let hints = crash_hints(&all_crashes);
+    let app_crashes = crashes
+        .iter()
+        .filter(|block| {
+            classify_crash(block)
+                .map(|hint| hint.class != "known_tcg_quirk")
+                .unwrap_or(true)
+        })
+        .count();
     let crash_text = crashes.join("\n\n");
     let _ = fs::write(o.out.join("crashes.txt"), &crash_text);
 
@@ -2502,13 +2649,37 @@ pub fn smoke(ctx: &Ctx, o: &SmokeOpts) -> Result<(), String> {
         live,
         stats.as_ref().map(|s| s.unique).unwrap_or(0)
     ));
-    md.push_str(&format!("- crash blocks: {}\n\n", crashes.len()));
+    md.push_str(&format!("- crash blocks: {}\n", crashes.len()));
+    md.push_str(&format!(
+        "- crash hints: {}\n\n",
+        if hints.is_empty() {
+            "none".to_string()
+        } else {
+            hints
+                .iter()
+                .map(|hint| hint.class)
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    ));
     if crashes.is_empty() {
-        md.push_str("No FATAL EXCEPTION or ANR found.\n");
+        md.push_str("No FATAL EXCEPTION or ANR found for this package.\n");
     } else {
         md.push_str("## Crashes\n```\n");
         md.push_str(&crash_text);
         md.push_str("\n```\n");
+    }
+    if !hints.is_empty() {
+        md.push_str("\n## Crash hints\n");
+        for hint in &hints {
+            md.push_str(&format!("- **{}**: {}\n", hint.class, hint.summary));
+        }
+        if hints
+            .iter()
+            .any(|hint| hint.class == "known_tcg_quirk")
+        {
+            md.push_str("\nKnown TCG Bluetooth system-service aborts are ignored for the app verdict.\n");
+        }
     }
 
     let ok = install_err.is_none()
@@ -2517,7 +2688,7 @@ pub fn smoke(ctx: &Ctx, o: &SmokeOpts) -> Result<(), String> {
         && frames > 0
         && shot_ok
         && live
-        && crashes.is_empty();
+        && app_crashes == 0;
     md.push_str(&format!(
         "\nresult: {}\n",
         if ok { "PASS" } else { "FAIL" }
@@ -2529,7 +2700,7 @@ pub fn smoke(ctx: &Ctx, o: &SmokeOpts) -> Result<(), String> {
     ctx.emit(
         "",
         &format!(
-            "{{\"package\":{},\"pass\":{},\"report\":{},\"installError\":{},\"launchError\":{},\"pid\":{},\"frames\":{},\"screenshot\":{},\"displayLive\":{},\"crashBlocks\":{},\"aot\":{}}}",
+            "{{\"package\":{},\"pass\":{},\"report\":{},\"installError\":{},\"launchError\":{},\"pid\":{},\"frames\":{},\"screenshot\":{},\"displayLive\":{},\"crashBlocks\":{},\"appCrashes\":{},\"crash_hints\":{},\"aot\":{}}}",
             jstr(&package),
             ok,
             jstr(&report.display().to_string()),
@@ -2540,6 +2711,8 @@ pub fn smoke(ctx: &Ctx, o: &SmokeOpts) -> Result<(), String> {
             shot_ok,
             live,
             crashes.len(),
+            app_crashes,
+            crash_hints_json(&hints),
             o.aot
         ),
     );
@@ -3525,6 +3698,7 @@ pub fn setup(ctx: &Ctx, fast: bool) -> Result<(), String> {
         camera_back: "none".to_string(),
         camera_front: "none".to_string(),
         storage_mb: None,
+        fps: None,
         writable_system: false,
         bluetooth: false,
     };
@@ -4615,6 +4789,21 @@ pub fn shell(
 pub fn connect(ctx: &Ctx, target: &str) -> Result<(), String> {
     let serial = adb::connect(target)?;
     let adb = Adb::new(&serial)?;
+    if !adb.alive() {
+        // Fresh `adb connect` targets can flap through offline. Confirm it is
+        // actually offline before restarting the server; booting is not offline.
+        let mut offline = 0u8;
+        for _ in 0..2 {
+            if adb.state().as_deref() == Some("offline") {
+                offline += 1;
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        if offline >= 2 {
+            log(&format!("{serial} stayed offline; trying adb recovery"));
+            let _ = adb::recover_offline(&serial);
+        }
+    }
     if !adb.alive() {
         return Err(format!("connected to {serial} but it is not online yet; retry in a few seconds"));
     }
@@ -6412,6 +6601,14 @@ mod tests {
     }
 
     #[test]
+    fn abort_message_starts_a_native_crash_block() {
+        let log = "Abort message: 'Cannot process signal 11'\n#04 libndk_translation.so (berberis::HandleHostSignal)\n";
+        let blocks = crash_blocks(log, "");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(classify_crash(&blocks[0]).unwrap().class, "native_bridge_fault");
+    }
+
+    #[test]
     fn native_tombstone_keeps_full_backtrace() {
         let mut log = String::from("Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR)\n");
         for i in 0..400 {
@@ -6425,6 +6622,60 @@ mod tests {
     #[test]
     fn crash_blocks_ignore_clean_logs() {
         assert!(crash_blocks("I/ActivityManager: all good\nW/Foo: slow", "pkg").is_empty());
+    }
+
+    #[test]
+    fn classifies_native_bridge_signal_faults() {
+        let block = "Abort message: 'Cannot process signal 11'\n#04 /system/lib64/libndk_translation.so (berberis::HandleHostSignal+0x10)";
+        let hint = classify_crash(block).unwrap();
+        assert_eq!(hint.class, "native_bridge_fault");
+        assert!(hint.summary.contains("libndk_translation"));
+    }
+
+    #[test]
+    fn classifies_swappy_gl_init_crashes() {
+        let block = "#02 libminecraftpe.so (swappy::SwappyDisplayManager::SwappyDisplayManager(...))\n#04 libminecraftpe.so (swappy::SwappyGL::SwappyGL(...))";
+        let hint = classify_crash(block).unwrap();
+        assert_eq!(hint.class, "swappy_gl_init");
+        assert!(hint.summary.contains("refresh-rate"));
+    }
+
+    #[test]
+    fn classifies_tcg_bluetooth_aborts_as_known_noise() {
+        let block = "Abort message: 'SIGABRT'\n#00 libbluetooth.so (bt_stack_manage+0x40)\nProcess: com.android.bluetooth";
+        let hint = classify_crash(block).unwrap();
+        assert_eq!(hint.class, "known_tcg_quirk");
+
+        let droid = "Fatal signal 6 (SIGABRT)\npid: 1234, tid: 1234, name: droid.bluetooth";
+        assert_eq!(classify_crash(droid).unwrap().class, "known_tcg_quirk");
+    }
+
+    #[test]
+    fn swappy_signals_find_swappy_and_bedrock_libraries() {
+        let entries = vec![
+            "lib/arm64-v8a/libminecraftpe.so".to_string(),
+            "lib/arm64-v8a/libswappy.so".to_string(),
+            "classes.dex".to_string(),
+        ];
+        let signals = swappy_signals(&entries);
+        assert_eq!(
+            signals,
+            vec![
+                "lib/arm64-v8a/libminecraftpe.so",
+                "lib/arm64-v8a/libswappy.so"
+            ]
+        );
+        assert!(swappy_signals(&["lib/x86_64/libfoo.so".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn unknown_crashes_have_no_hint_and_hints_dedupe() {
+        assert!(classify_crash("FATAL EXCEPTION: main\njava.lang.RuntimeException: boom").is_none());
+        let blocks = vec![
+            "libndk_translation.so berberis::HandleHostSignal".to_string(),
+            "Cannot process signal 11 in libndk_translation.so".to_string(),
+        ];
+        assert_eq!(crash_hints(&blocks).len(), 1);
     }
 
     #[test]

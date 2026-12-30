@@ -116,7 +116,7 @@ crash blocks, UI tree, screenshot and `summary.txt`.
 
 | Command | Purpose |
 | --- | --- |
-| `up [--api N] [--image default\|aosp_atd\|google_atd\|google_apis\|google_apis_playstore] [--abi A] [--device PROFILE] [--gpu auto\|swiftshader_indirect\|angle_indirect\|host\|guest\|off] [--audio] [--camera-back M] [--camera-front M] [--storage MB] [--writable-system] [--bluetooth] [--port P] [--memory MB] [--cores N] [--timeout S] [--snapshot\|--fast] [--wipe]` | Boot or reuse a device; prints serial |
+| `up [--api N] [--image default\|aosp_atd\|google_atd\|google_apis\|google_apis_playstore] [--abi A] [--device PROFILE] [--gpu auto\|swiftshader_indirect\|angle_indirect\|host\|guest\|off] [--audio] [--camera-back M] [--camera-front M] [--storage MB] [--fps N] [--writable-system] [--bluetooth] [--port P] [--memory MB] [--cores N] [--timeout S] [--snapshot\|--fast] [--wipe]` | Boot or reuse a device; prints serial; `--fps` writes `hw.lcd.fps` |
 | `snapshot list\|save\|load\|delete [NAME]` / `down --save` | Quick-boot snapshots (ext4 AVD home) |
 | `connect HOST[:PORT]` / `disconnect [SERIAL]` | Attach a physical phone or Redroid/Waydroid container; the web Devices page has the same form and stores the serial so the console can target it |
 | `down [--all]` | Stop device(s) |
@@ -124,7 +124,7 @@ crash blocks, UI tree, screenshot and `summary.txt`.
 | `status` | Devices with Android version, API, ABI, `arm64: native\|translated\|unsupported`, native bridge, boot flag |
 | `doctor` | SDK, adb, emulator, JDK, host arch, acceleration, `arm64 support: native/translated/redroid/none`, guest arm64 mode/bridge, the GPU `--gpu auto` would pick (and why), redroid docker/binderfs/binfmt, AVD checks |
 | `avds` | List AVDs |
-| `preflight <apk>` | Package/minSdk/ABI checks before install; ABIs also come from `lib/<abi>/` in the APK zip, jni/preloader sidecars are flagged, and it still works without aapt2 (ABI-only warning); warns when an arm64-only APK would run through libndk/libhoudini translation |
+| `preflight <apk>` | Package/minSdk/ABI checks before install; ABIs also come from `lib/<abi>/` in the APK zip, jni/preloader sidecars are flagged, and it still works without aapt2 (ABI-only warning); warns when an arm64-only APK or Swappy/libminecraftpe would run through libndk/libhoudini translation |
 | `install [--pkg P] [--abi A] [--aot] <apk\|.apks\|.xapk\|.obb\|.mcpack\|dir>...` | Apps, split bundles, OBB data, Minecraft packs; `--abi arm64-v8a` on the Play image; `--aot` compiles after install |
 | `compile <pkg> [--mode speed\|speed-profile\|quicken]` | AOT-compile an installed app; `speed` cuts startup ANRs on TCG |
 | `uninstall <pkg>` / `clear <pkg>` | Remove an app / wipe its data |
@@ -219,6 +219,14 @@ Host-side transport is no longer the bottleneck. On a loopback ADB stub (fake de
 `devices`, `props`, `getprop` and a `screencap` request took 0.2–0.3 ms through the smart socket
 versus 20.3–20.4 ms through an `adb` subprocess; those are transport numbers, not guest latency.
 `docs/RUST_ARCHITECTURE.md` records the measurement and the limits of what Rust can fix.
+
+If adb briefly reports `offline` after boot, `wait_boot`, `status`, and `connect` try
+`adb reconnect offline` first and only then a bounded `kill-server`/`start-server`; a normal
+`booting` device is left alone. Crash output from `logs --crash`, `bugreport`, and `smoke --json`
+carries a hint: `native_bridge_fault` means libndk/berberis failed on an ARM64 signal, not proof
+of an app bug; `swappy_gl_init` points at frame-pacing/EGL init; `known_tcg_quirk` is Bluetooth
+system-service noise and does not fail `smoke`. `preflight` warns before launch when an APK links
+Swappy/libminecraftpe and the guest is arm64-translated. Statica cannot patch `berberis`.
 
 ## Constraints on a CPU-only host
 

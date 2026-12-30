@@ -66,7 +66,7 @@ DEVICE
      [--abi x86_64|arm64-v8a] (default: host arch + image: arm64/arm64-v8a/google_apis, x86_64/default)
      [--device PROFILE] [--gpu auto|swiftshader_indirect|angle_indirect|host|guest|off|custom-icd:JSON] [--audio]
      [--camera-back none|emulated|webcam0] [--camera-front ...] [--storage MB]
-     [--writable-system] [--bluetooth] [--port P] [--memory MB] [--cores N] [--timeout S]
+     [--fps N] [--writable-system] [--bluetooth] [--port P] [--memory MB] [--cores N] [--timeout S]
      [--snapshot|--fast] [--wipe]
   setup [--fast]                one-shot bring-up
   connect HOST[:PORT]           attach to a physical phone or Redroid/Waydroid
@@ -272,6 +272,7 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
                     camera_front: take_value(&mut args, "--camera-front")
                         .unwrap_or_else(|| "none".to_string()),
                     storage_mb: take_value(&mut args, "--storage").and_then(|v| v.parse().ok()),
+                    fps: take_value(&mut args, "--fps").and_then(|v| v.parse().ok()),
                     writable_system: take_flag(&mut args, "--writable-system"),
                     bluetooth: take_flag(&mut args, "--bluetooth"),
                 },
@@ -326,6 +327,7 @@ fn run(ctx: &Ctx, command: &str, mut args: Vec<String>) -> Result<(), String> {
                 camera_front: take_value(&mut args, "--camera-front")
                     .unwrap_or_else(|| "none".to_string()),
                 storage_mb: take_value(&mut args, "--storage").and_then(|v| v.parse().ok()),
+                fps: take_value(&mut args, "--fps").and_then(|v| v.parse().ok()),
                 writable_system: take_flag(&mut args, "--writable-system"),
                 bluetooth: take_flag(&mut args, "--bluetooth"),
             };

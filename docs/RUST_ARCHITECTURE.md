@@ -52,6 +52,26 @@ Timeouts are the existing per-command ceilings. Cheap probes get 30 s, captures
 120 s, installs 1800 s; `STATICA_ADB_TIMEOUT` still overrides all of them.
 Set `STATICA_NO_TCP=1` to force the binary path for comparison or debugging.
 
+## Offline recovery
+
+Post-boot adb can leave a serial in `offline` for a few seconds. `wait_boot`, `status`
+and `connect` recover it instead of waiting out the boot timeout:
+
+1. `adb reconnect offline` (non-destructive).
+2. If the state is still `offline`, `adb kill-server` then `adb start-server`.
+3. Poll `get-state` for up to 12 s for `device`.
+
+The decision is a pure state machine (`recover_offline_with`) with injected state,
+command runner and wait, so tests cover these cases without a device:
+
+- `device` is a no-op; no server command runs;
+- transient `offline` recovers after `reconnect offline`;
+- repeated `offline` runs `reconnect offline` *before* `kill-server`/`start-server`;
+- `booting` and unknown states never trigger recovery.
+
+`wait_boot` requires three consecutive `offline` observations, and only makes one
+recovery attempt per offline episode.
+
 ## Batch sessions
 
 `statica batch FILE` (or stdin) accepts newline-delimited actions:
@@ -76,6 +96,31 @@ between screenshots. No per-action process is spawned either way.
 `set -e` is used by default, so the first failing action stops the run.
 `--continue` records failures and keeps going. Parser errors report the source
 line.
+
+## Crash hints
+
+Crash blocks get a hint from `classify_crash()`, surfaced by `logs --crash`,
+`bugreport` (`summary.txt` and JSON) and `smoke` (`--json` and `report.md`):
+
+| Class | Trigger | Meaning |
+| --- | --- | --- |
+| `native_bridge_fault` | `berberis::HandleHostSignal`, `libndk_translation.so`, `Cannot process signal 11` | ARM64 translator fault, not necessarily an app bug |
+| `swappy_gl_init` | `swappy::SwappyGL`, `SwappyDisplayManager` | frame-pacing/display/EGL init failure under emulation |
+| `known_tcg_quirk` | `bt_stack_manage`, or `droid.bluetooth` + SIGABRT | Bluetooth system-service noise, not an app crash |
+
+The classifier is text-only and makes no claim to have patched `libndk_translation.so`.
+`smoke` excludes `known_tcg_quirk` blocks from the pass/fail verdict.
+
+## Display refresh rate
+
+`statica up --fps N` writes `hw.lcd.fps = N` into the AVD `config.ini`. Re-running without
+`--fps` preserves an existing value; `--fps` replaces it. This changes the refresh rate
+reported to Choreographer/Swappy, not the speed at which TCG can render frames.
+
+`preflight` additionally scans the APK central directory for `libswappy`/`Swappy`/
+`libminecraftpe.so`. When the target guest is `translated` (libndk/libhoudini), it warns
+that Swappy GL init has been observed to SIGABRT in `berberis` before gameplay and suggests
+a real ARM64 device or `--gpu angle_indirect`/`guest` with `--fps 60`.
 
 ## GPU boundary
 

@@ -13,12 +13,12 @@ the original bash implementation (fallback, and a readable reference for the raw
 
 | Command | Purpose |
 | --- | --- |
-| `statica up` | Boot or reuse a headless device; `--image`, `--device`, `--gpu auto\|swiftshader_indirect\|angle_indirect\|host\|guest\|off\|custom-icd:JSON`, `--audio`, `--camera-*`, `--storage`, `--memory`, `--cores`, `--writable-system`, `--bluetooth`, `--fast`; `--gpu auto` uses the host GPU only when a `/dev/dri/renderD*` node is readable and writable, and logs why it fell back |
+| `statica up` | Boot or reuse a headless device; `--image`, `--device`, `--gpu auto\|swiftshader_indirect\|angle_indirect\|host\|guest\|off\|custom-icd:JSON`, `--audio`, `--camera-*`, `--storage`, `--fps`, `--memory`, `--cores`, `--writable-system`, `--bluetooth`, `--fast`; `--gpu auto` uses the host GPU only when a `/dev/dri/renderD*` node is readable and writable, and logs why it fell back |
 | `statica snapshot list\|save\|load\|delete [NAME]` | Quick-boot snapshots; `down --save` saves one before stopping |
 | `statica connect HOST[:PORT]` | Attach a physical arm64 phone or Redroid/Waydroid container; use its serial with `--serial` |
 | `statica redroid up\|down\|status\|check` | Persistent Redroid container (x86_64 or arm64); `--name`, `--gpu`, `--width/--height/--dpi/--fps`; data under `~/.statica/redroid/<name>/data`; `check` prints the exact install command for each missing prerequisite, and `check --with-bridge` asserts that a local x86_64 image actually ships libndk/libhoudini (statica never pulls images) |
 | `statica status` / `doctor` | Devices and versions / host readiness, arch-vs-ABI warnings |
-| `statica preflight app.apk` | minSdk, targetSdk, ABI (aapt + `lib/<abi>/` from the APK zip), launcher checks, Frida/gadget/preloader sidecars, and an explicit warning when an arm64-only APK would run under libndk/libhoudini translation |
+| `statica preflight app.apk` | minSdk, targetSdk, ABI (aapt + `lib/<abi>/` from the APK zip), launcher checks, Frida/gadget/preloader sidecars, and explicit warnings when an arm64-only APK or Swappy/libminecraftpe would run under libndk/libhoudini translation |
 | `statica install app.apk` | APKs, split dirs, `.apks`/`.xapk` bundles, `.obb`, and `.mcpack`/`.mcworld`/`.mcaddon`; `--abi arm64-v8a` forces a translated ABI on the Play image; `--aot` compiles the app after install |
 | `statica compile <package> [--mode speed\|speed-profile\|quicken]` | AOT-compile an installed app (`cmd package compile`); `speed` removes most startup ANRs on TCG |
 | `statica launch <package>` | Start the launcher activity and wait for it to be resumed |
@@ -53,17 +53,21 @@ the original bash implementation (fallback, and a readable reference for the raw
 
 `smoke` exits non-zero when install or launch fails, the process dies, a `FATAL EXCEPTION`/`ANR`
 block mentions the package, zero frames rendered, or the framebuffer is uniform, and writes
-`report.md`, `screenshot.png`, `ui.txt`, `logcat.txt`, and `crashes.txt` as evidence. Every command
-accepts `--json`.
+`report.md`, `screenshot.png`, `ui.txt`, `logcat.txt`, and `crashes.txt` as evidence. Crash blocks
+carry a hint in `logs --crash`, `bugreport`, and `smoke --json`: `native_bridge_fault` (libndk/
+berberis), `swappy_gl_init`, or `known_tcg_quirk` (Bluetooth SIGABRT noise, ignored for the smoke
+verdict). Every command accepts `--json`.
 
-Three agent-facing details are deliberate: cheap adb operations (`get-state`, `devices`,
+Four agent-facing details are deliberate: cheap adb operations (`get-state`, `devices`,
 `getprop`, `pidof`, `pm path`, `props`, screenshots, `batch`) go through the ADB server's
 smart-socket protocol instead of spawning a process, with transparent fallback to the `adb`
 binary; `status` and `doctor` report arm64 capability as `native`, `translated`
 (libndk/libhoudini) or `unsupported` from one bounded `getprop` round-trip; and `doctor` /
-`gpu-bench` print which GPU `--gpu auto` would pick and why. Persistent session runs separate
-stdout and stderr; a timed-out command restarts the session and says so instead of leaving the
-shell wedged mid-command. Architecture and honest limits: `docs/RUST_ARCHITECTURE.md`.
+`gpu-bench` print which GPU `--gpu auto` would pick and why; and a device that reports `offline`
+is recovered with `adb reconnect offline`, then a bounded adb server restart, instead of waiting
+out the boot timeout or failing a status check. Persistent session runs separate stdout and
+stderr; a timed-out command restarts the session and says so instead of leaving the shell wedged
+mid-command. Architecture and honest limits: `docs/RUST_ARCHITECTURE.md`.
 
 ## Requirements
 
@@ -225,6 +229,11 @@ partition warm, and running one device at a time. New levers for speed:
   explains the measurement.
 - `statica batch` sends a whole tap/swipe/key/sleep sequence over one persistent shell, so a
   10-step UI flow costs one shell instead of ten CLI invocations.
+- `statica up --fps 60` writes `hw.lcd.fps` into the AVD config, so Choreographer/Swappy sees a
+  stable refresh rate rather than the emulator default. This changes pacing, not TCG throughput.
+- `statica preflight` warns when an APK links Swappy/libminecraftpe and the target is an
+  arm64-on-x86_64 (`libndk_translation`) guest; that path has been observed to SIGABRT in
+  `berberis` before gameplay. Statica does not patch Google's translator.
 - `statica up --gpu auto` picks the host GPU only when a `/dev/dri/renderD*` node is readable
   and writable, and logs the fallback reason; `--gpu custom-icd:JSON` is the hook for a custom
   Vulkan ICD (the renderer boundary is in `src/gpu.rs`). `statica install --aot` compiles a large

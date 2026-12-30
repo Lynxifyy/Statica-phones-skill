@@ -351,6 +351,64 @@ impl Adb {
         self.try_out(&["get-state"]).as_deref() == Some("device")
     }
 
+    /// Raw adb device state, including `offline` and `unauthorized`.
+    /// `get-state` exits non-zero while offline, but the message still says so.
+    pub fn state(&self) -> Option<String> {
+        let text = match self.output(&["get-state"]) {
+            Ok(o) => format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+            Err(e) => e,
+        };
+        parse_state(&text).map(str::to_string)
+    }
+
+    fn host_command_timeout(&self, args: &[&str], timeout: Duration) -> Result<(), String> {
+        let mut child = Command::new(&self.path)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("adb {}: {e}", args.join(" ")))?;
+        let started = Instant::now();
+        loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| format!("adb {}: {e}", args.join(" ")))?
+            {
+                let mut err = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = stderr.read_to_string(&mut err);
+                }
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "adb {} failed: {}",
+                    args.join(" "),
+                    if err.trim().is_empty() {
+                        status.to_string()
+                    } else {
+                        err.trim().to_string()
+                    }
+                ));
+            }
+            if started.elapsed() > timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "adb {} timed out after {}s",
+                    args.join(" "),
+                    timeout.as_secs()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Host -> guest socket forwarding (`adb forward tcp:8080 tcp:8080`).
     pub fn forward(&self, local: &str, remote: &str) -> Result<String, String> {
         let local = socket_spec(local);
@@ -538,6 +596,80 @@ fn ok_output(stdout: Vec<u8>) -> Output {
     }
 }
 
+// ---------------------------------------------------------------- offline recovery
+
+fn parse_state(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("offline") {
+        Some("offline")
+    } else if lower.contains("unauthorized") {
+        Some("unauthorized")
+    } else if lower.lines().any(|l| l.trim() == "device") {
+        Some("device")
+    } else if lower.contains("bootloader") {
+        Some("bootloader")
+    } else if lower.contains("recovery") {
+        Some("recovery")
+    } else if lower.contains("sideload") {
+        Some("sideload")
+    } else {
+        None
+    }
+}
+
+fn wait_for_device<S, W>(state: &mut S, wait: &mut W) -> bool
+where
+    S: FnMut() -> Option<String>,
+    W: FnMut(Duration),
+{
+    for _ in 0..24 {
+        if state().as_deref() == Some("device") {
+            return true;
+        }
+        wait(Duration::from_millis(500));
+    }
+    false
+}
+
+/// State machine behind [`recover_offline`], injectable so tests do not need
+/// a running adb server. A healthy device is a no-op; an offline device is
+/// reconnected first, and only a still-offline device restarts the server.
+fn recover_offline_with<S, R, W>(
+    mut state: S,
+    mut run: R,
+    mut wait: W,
+) -> Result<bool, String>
+where
+    S: FnMut() -> Option<String>,
+    R: FnMut(&[&str], Duration) -> Result<(), String>,
+    W: FnMut(Duration),
+{
+    if state().as_deref() != Some("offline") {
+        return Ok(false);
+    }
+    run(&["reconnect", "offline"], Duration::from_secs(10))?;
+    if wait_for_device(&mut state, &mut wait) {
+        return Ok(true);
+    }
+    run(&["kill-server"], Duration::from_secs(15))?;
+    run(&["start-server"], Duration::from_secs(20))?;
+    if wait_for_device(&mut state, &mut wait) {
+        return Ok(true);
+    }
+    Err("adb device is still offline after `reconnect offline` and a server restart".to_string())
+}
+
+/// Recover a device stuck in `offline` after boot or after `adb connect`:
+/// try the non-destructive `adb reconnect offline` first, then restart the
+/// local adb server. Returns `Ok(false)` when the device was not offline.
+pub fn recover_offline(serial: &str) -> Result<bool, String> {
+    let adb = Adb::new(serial)?;
+    let state = || adb.state();
+    let run = |args: &[&str], timeout: Duration| adb.host_command_timeout(args, timeout);
+    let wait = |d: Duration| std::thread::sleep(d);
+    recover_offline_with(state, run, wait)
+}
+
 pub fn devices() -> Vec<DeviceInfo> {
     if std::env::var("STATICA_NO_TCP").ok().as_deref() != Some("1") {
         if let Ok(text) = adb_proto::host_devices(Duration::from_secs(5)) {
@@ -601,6 +733,77 @@ mod tests {
     #[test]
     fn host_arch_is_known() {
         assert!(!host_arch().is_empty());
+    }
+
+    #[test]
+    fn adb_state_parser_distinguishes_offline_from_booting() {
+        assert_eq!(parse_state("device\n"), Some("device"));
+        assert_eq!(parse_state("error: device offline"), Some("offline"));
+        assert_eq!(parse_state("error: device unauthorized"), Some("unauthorized"));
+        assert_eq!(parse_state("error: device 'emulator-5554' not found"), None);
+    }
+
+    #[test]
+    fn healthy_device_does_not_restart_adb() {
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let recovered = recover_offline_with(
+            || Some("device".to_string()),
+            |args, _| {
+                calls.borrow_mut().push(args.join(" "));
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(!recovered);
+        assert!(calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn reconnect_alone_recovers_transient_offline() {
+        let reconnected = std::cell::Cell::new(false);
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let recovered = recover_offline_with(
+            || {
+                Some(if reconnected.get() { "device" } else { "offline" }.to_string())
+            },
+            |args, _| {
+                calls.borrow_mut().push(args.join(" "));
+                if args == ["reconnect", "offline"] {
+                    reconnected.set(true);
+                }
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(recovered);
+        assert_eq!(*calls.borrow(), vec!["reconnect offline"]);
+    }
+
+    #[test]
+    fn repeated_offline_reconnects_before_restarting_the_server() {
+        let server_started = std::cell::Cell::new(false);
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let recovered = recover_offline_with(
+            || {
+                Some(if server_started.get() { "device" } else { "offline" }.to_string())
+            },
+            |args, _| {
+                calls.borrow_mut().push(args.join(" "));
+                if args == ["start-server"] {
+                    server_started.set(true);
+                }
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(recovered);
+        assert_eq!(
+            *calls.borrow(),
+            vec!["reconnect offline", "kill-server", "start-server"]
+        );
     }
 
     #[test]
