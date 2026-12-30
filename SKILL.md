@@ -266,6 +266,13 @@ Swappy/libminecraftpe and the guest is arm64-translated. Statica cannot patch `b
   `arm64 support: native|translated|redroid|none`; `redroid check` adds docker/binderfs/binfmt and
   whether the configured image carries libndk/libhoudini. On an arm64 host the default is already
   `google_apis`/`arm64-v8a` and no bridge is involved.
+- **Translated games get further on older APIs (observed).** On a KVM-less TCG host, Minecraft
+  Bedrock 1.26.71 on **API 30 `google_apis` x86_64** (which also ships `libndk_translation`;
+  `abilist` includes `arm64-v8a`) passes Swappy's refresh-rate init, gains a GLES3 context, runs
+  `MinecraftGame::init` and renders frames, then dies with `SIGILL` in its render thread. On
+  **API 35 `google_apis_playstore` x86_64** it aborts before any frame: `SIGABRT` in
+  `SwappyDisplayManager.nSetSupportedRefreshPeriods` (`berberis: Cannot process signal 11`). Both
+  still crash under translation — API 30 just gets further; neither is playable on this host.
 - **No real telephony/SMS/camera/NFC.** Emulated GPS and network shaping are available (`geo`,
   `net`); `camera` shows host webcams and guest IDs; use `--camera-back virtualscene` or `webcam0`.
 - **Bluetooth is off by default** because the emulated BT stack SIGABRTs under TCG; `--bluetooth`
