@@ -189,7 +189,12 @@ The guest is defined by three coordinates passed to `up`:
   for AOSP), while x86_64 hosts boot `system-images;android-35;default;x86_64`.
   On x86_64, `up --abi arm64-v8a` automatically boots the `google_apis_playstore` x86_64 image
   with `libndk_translation.so`; the guest advertises `abilist x86_64,arm64-v8a`, and
-  `install --abi arm64-v8a` runs real AArch64 JNI code. `status` reports `arm64=translated`;
+  `install --abi arm64-v8a` runs real AArch64 JNI code. The bridge is image-specific: the
+  `android-34` and `android-35` `google_apis_playstore` x86_64 images ship `libndk_translation`,
+  but the `android-33 google_apis_playstore x86_64` image advertises `abilist=x86_64` only, so
+  `--api 33 --abi arm64-v8a` cannot run arm64 APKs — keep the default API 35 (on a KVM-less TCG
+  host the API 34 image booted its kernel and started `system_server` but never reached adb/boot
+  completion, while API 35 booted in ~9–13 min). `status` reports `arm64=translated`;
   `doctor` shows the layer and the host's default ABI. The SDK's x86_64 emulator cannot run a
   native arm64 guest, so use an arm64 host, `statica redroid` with an arm64 image, or
   `statica connect` for one.
